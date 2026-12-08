@@ -62,7 +62,7 @@ A mini RC car carries a small first-person-view (FPV) camera and streams video o
 | 1 | Problem definition & scope | this README |
 | 2 | Software Requirements Specification | [docs/SRS.md](docs/SRS.md) |
 | 3 | Technical review of simulations | `docs/` (TBD) |
-| 4 | Simulation (chosen / built) | TBD |
+| 4 | Simulation (chosen / built) | [sim/](sim/), [docs/SIMULATOR.md](docs/SIMULATOR.md) |
 | 5 | Control-loop framework | TBD |
 | 6 | Video overlay tool (lane center + Wheel/Speed) | TBD |
 | 7 | Training mechanism & benchmark | TBD |
@@ -91,11 +91,97 @@ A mini RC car carries a small first-person-view (FPV) camera and streams video o
 
 ---
 
-## 4. Project Roadmap
+## 4. Quick Start – Simulator
+
+A lightweight 2D-to-FPV simulator: a top-down track map is turned into a low-angle front camera view with a homography, and a simple RC car model drives on it. A dashed guide line marks the lane center along the whole track. Drive it yourself first, then plug in a controller that gets camera frames and sends back `(wheel, speed)`.
+
+### 4.1 One-time setup (first time only)
+
+1. Install **Python 3.9 or newer** from [python.org](https://www.python.org/downloads/). On Windows, tick **"Add Python to PATH"** in the installer.
+2. Get the code:
+   ```bash
+   git clone https://github.com/einavgross/I2SE_EX4.git
+   ```
+   Or, on GitHub: **Code → Download ZIP**, then unzip it.
+3. Open a terminal **inside the project folder** (the folder that contains `run_sim.py`):
+   - **Windows:** open the folder in File Explorer, type `cmd` in the address bar, press Enter.
+   - **macOS / Linux:** open Terminal, type `cd ` (with a space), drag the folder into the window, press Enter.
+   - **VS Code:** *File → Open Folder…*, then *Terminal → New Terminal*.
+4. Install the libraries (NumPy, OpenCV, Pygame, pytest):
+   ```bash
+   pip install -r requirements.txt
+   ```
+   If `pip` is not found, use `python -m pip install -r requirements.txt` (on macOS: `python3 -m pip ...`).
+
+### 4.2 Every time you want to run the simulation
+
+1. Open a terminal **in the project folder** (as in step 3 above).
+2. Run:
+   ```bash
+   python run_sim.py
+   ```
+   On macOS / Linux, use `python3` if `python` is not found.
+3. A window opens. Click it once so it receives your keys, then drive:
+
+   | Key | Action |
+   |-----|--------|
+   | `↑` / `↓` | Raise / lower speed. The speed is kept. |
+   | `←` / `→` | Steer. The wheel springs back to center. |
+   | `0` … `9` | Speed preset (0 % … 90 %) |
+   | Mouse | Drag the Wheel / Speed bars |
+   | `SPACE` | Emergency stop |
+   | `G` | Guide line on/off |
+   | `T` | Clear the trail |
+   | `TAB` | Autonomous on/off |
+   | `R` | Reset |
+   | `ESC` / `Q` | Quit |
+
+4. Close the window (or press `ESC`). The terminal prints the result, for example:
+   `time 20.5s | laps 1 [18.40s] | off-track events 4`
+
+### 4.3 Other ways to run it
+
+```bash
+python run_sim.py --track oval             # use another track map (from sim/tracks/)
+python run_sim.py --auto                   # start with the baseline autonomous controller
+python run_sim.py --record                 # also save original video, overlay video and CSV to runs/<date_time>/
+python run_sim.py --headless --seconds 60  # 1-minute autonomous race, no window, prints laps
+python run_sim.py --help                   # list all options
+python -m pytest -q                        # run the tests
+```
+
+Options can be combined, e.g. `python run_sim.py --track oval --auto --record`.
+
+### 4.4 Troubleshooting
+
+| Problem | Fix |
+|---------|-----|
+| `python` is not recognized | Reinstall Python with "Add Python to PATH" ticked, or try `py run_sim.py` (Windows) / `python3 run_sim.py` (macOS / Linux). |
+| `ModuleNotFoundError: No module named 'cv2'` (or `pygame`) | Run step 4 of the setup again: `pip install -r requirements.txt`. |
+| `can't open file 'run_sim.py'` | The terminal is not in the project folder. `cd` into the folder that contains `run_sim.py`. |
+| The car does not react to keys | Click the simulator window once to give it focus. |
+| The car does not move | Press `↑` or a number key: the speed starts at 0. Speeds below 10 % do not move the car. Check that `SPACE` (e-stop) is off. |
+
+### 4.5 Plug in your own controller
+
+```python
+from sim import RCSim
+sim = RCSim("default")                 # or "oval", or a path to your own track .json
+frame = sim.reset()
+while True:
+    wheel, speed = my_controller(frame)   # wheel 0..100 (50 = straight), speed 0..100
+    frame, info = sim.step(wheel, speed)
+```
+
+Full details are in [docs/SIMULATOR.md](docs/SIMULATOR.md): the API, the track map format and the car/camera parameters.
+
+---
+
+## 5. Project Roadmap
 - [x] Create repository, define problem and scope (README)
 - [x] SRS document
 - [ ] Technical review of related simulations
-- [ ] Find / construct the simulation
+- [x] Construct the simulation (first version – calibrate to the real car)
 - [ ] Control-loop framework in simulation
 - [ ] Overlay on real RC car video (lane center + Wheel + Speed)
 - [ ] Training mechanism & benchmark
