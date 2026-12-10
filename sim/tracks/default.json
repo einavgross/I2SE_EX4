@@ -4,8 +4,6 @@
   "floor_margin_cm": 60,
   "lane_width_cm": 22,
   "line_width_cm": 1.5,
-  "dash_cm": [6, 6],
-  "solid_side": "left",
   "px_per_cm": 6,
   "start_index": 0,
   "centerline": [

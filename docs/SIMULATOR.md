@@ -15,7 +15,7 @@ A lightweight, real-time 2D-to-FPV simulator for developing and testing the auto
   bicycle model  ◀── (wheel %, speed %) ◀──  your controller
 ```
 
-1. **Track** – a closed centerline (control points in cm) is smoothed into a spline. A white mat is drawn on a darker floor, with a **solid black line** on one side of the lane and a **dashed black line** on the other, like the classroom track. A **dashed blue guide line** runs along the lane center for the whole track. It is a visual aid for driving and checking trajectories, and it is drawn only in the display view, never in the frames a controller gets.
+1. **Track** – a closed centerline (control points in cm) is smoothed into a spline. A white mat is drawn on a darker floor, with a **solid black line on both sides** of the lane. A **dashed black middle line** runs along the lane center for the whole track. It is a visual aid for driving and checking trajectories, and it is drawn only in the display view, never in the frames a controller gets.
 2. **FPV camera** – the mat is a flat plane, so a low, forward-tilted pinhole camera sees it through a single 3×3 **homography** built from the car's `(x, y, heading)`. One `cv2.warpPerspective` produces the frame. Above the horizon a plain "room wall" backdrop is drawn. A little blur and sensor noise make it look like real FPV video.
 3. **Car** – a kinematic **bicycle model** with:
    - a steering servo lag and a motor lag (first-order),
@@ -123,8 +123,6 @@ A track is one JSON file in `sim/tracks/`. Copy one and edit it. Only `centerlin
   "floor_margin_cm": 60,
   "lane_width_cm": 24,
   "line_width_cm": 1.5,
-  "dash_cm": [6, 6],
-  "solid_side": "right",
   "px_per_cm": 6,
   "start_index": 0,
   "centerline": [[50, 20], [150, 20], [180, 60], [150, 100], [50, 100], [20, 60]]
@@ -136,13 +134,12 @@ A track is one JSON file in `sim/tracks/`. Copy one and edit it. Only `centerlin
 | `centerline` | Control points of the lane center, in cm from the mat's top-left corner (x right, y down). The curve is closed and smoothed automatically. **Point order = driving direction.** |
 | `mat_size_cm` | White mat `[width, height]` |
 | `floor_margin_cm` | Dark floor visible around the mat |
-| `lane_width_cm` | Distance between the two black lines |
-| `solid_side` | `"left"` or `"right"`: the side of the solid line, relative to the driving direction |
-| `dash_cm` | Dashed line `[dash, gap]` |
+| `lane_width_cm` | Distance between the two solid black lines |
+| `line_width_cm` | Width of the black lines |
 | `px_per_cm` | Map resolution. Higher is sharper but slower. |
 | `start_index` | Where the car starts along the centerline (one sample per 0.5 cm) |
 | `mat_color`, `floor_color`, `line_color` | BGR colors |
-| `guide_color`, `guide_width_cm`, `guide_dash_cm` | The dashed center guide line (default: blue, 1 cm wide, `[4, 4]`) |
+| `guide_color`, `guide_width_cm`, `guide_dash_cm` | The dashed middle line (default: black, 1 cm wide, `[4, 4]` = 4 cm dash, 4 cm gap) |
 
 **Tip:** keep every curve's radius larger than half the lane width. If you don't, the inner line folds over itself.
 

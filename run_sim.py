@@ -30,12 +30,14 @@ from sim import RCSim
 class Recorder:
     """Saves runs/<date_time>/original.mp4, overlay.mp4 and commands.csv (SRS FR-18..21)."""
 
-    def __init__(self, fps, size, root="runs"):
+    def __init__(self, fps, size, root=Path(__file__).resolve().parent / "runs"):
         self.dir = Path(root) / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         self.dir.mkdir(parents=True, exist_ok=True)
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         self.orig = cv2.VideoWriter(str(self.dir / "original.mp4"), fourcc, fps, size)
         self.over = cv2.VideoWriter(str(self.dir / "overlay.mp4"), fourcc, fps, size)
+        if not (self.orig.isOpened() and self.over.isOpened()):
+            raise RuntimeError(f"Cannot write mp4 video to {self.dir} (OpenCV mp4v codec unavailable)")
         self.csv_file = open(self.dir / "commands.csv", "w", newline="")
         self.csv = csv.writer(self.csv_file)
         self.csv.writerow(["time", "frame", "wheel", "speed"])
@@ -140,7 +142,14 @@ def run_window(sim, ctl, auto, rec, scale):
     frame = sim.reset()
     info = sim.info()
     estop, guide = False, True
-    mini_h = sim.render_topdown(side_w).shape[0]
+    # Fit the minimap into the side panel, so tall track maps don't push the bars off-screen.
+    max_mini_h = H - 260                          # room left for the bars and status lines
+    mini_w = side_w
+    mini_h = sim.render_topdown(mini_w).shape[0]
+    if mini_h > max_mini_h:
+        mini_w = int(side_w * max_mini_h / mini_h)
+        mini_h = sim.render_topdown(mini_w).shape[0]
+    mini_x = fpv_w + (side_w - mini_w) // 2
     wheel_bar = (fpv_w + 12, mini_h + 10, side_w - 24, 22)
     speed_bar = (fpv_w + 12, mini_h + 40, side_w - 24, 22)
 
@@ -159,7 +168,10 @@ def run_window(sim, ctl, auto, rec, scale):
                     running = False
                 elif k == pg.K_TAB:
                     auto = not auto
-                    driver.wheel, driver.speed = (ctl.wheel, ctl.speed) if not auto else (50.0, 0.0)
+                    if auto:
+                        ctl.reset()                 # drop stale state from an earlier auto run
+                    else:                           # manual takes over at the current command
+                        driver.wheel, driver.speed = ctl.wheel, ctl.speed
                     driver.spring = True
                 elif k == pg.K_SPACE:
                     estop = not estop
@@ -184,9 +196,10 @@ def run_window(sim, ctl, auto, rec, scale):
                             driver.spring = False
 
         keys = pg.key.get_pressed()
-        manual = driver.update(keys[pg.K_LEFT], keys[pg.K_RIGHT], keys[pg.K_UP], keys[pg.K_DOWN], dt)
-        auto_cmd = ctl(frame) if auto else None
-        wheel, speed = auto_cmd if auto else manual
+        driver.update(keys[pg.K_LEFT], keys[pg.K_RIGHT], keys[pg.K_UP], keys[pg.K_DOWN], dt)
+        if estop:
+            driver.speed = 0.0                      # no hidden speed build-up during e-stop
+        wheel, speed = ctl(frame) if auto else (driver.wheel, driver.speed)
         if estop:
             speed = 0.0
 
@@ -201,7 +214,7 @@ def run_window(sim, ctl, auto, rec, scale):
         # ---- draw
         screen.fill((22, 22, 26))
         screen.blit(to_surface(pg, big), (0, 0))
-        screen.blit(to_surface(pg, sim.render_topdown(side_w, guide=guide)), (fpv_w, 0))
+        screen.blit(to_surface(pg, sim.render_topdown(mini_w, guide=guide)), (mini_x, 0))
         draw_bar(pg, screen, font, wheel_bar, "Wheel", wheel, center_mark=True)
         draw_bar(pg, screen, font, speed_bar, "Speed", speed)
 
@@ -213,7 +226,7 @@ def run_window(sim, ctl, auto, rec, scale):
              (f"{info['lap_times'][-1]:.2f} s" if info["lap_times"] else "-"), None),
             (f"off-track events: {info['off_track_events']}" + ("   << OFF TRACK" if info["off_track"] else ""),
              (255, 90, 90) if info["off_track"] else None),
-            (f"lane offset: {info['lateral_offset_cm']:+5.1f} cm", None),
+            (f"lane offset: {info['lateral_offset_cm'] + 0.0:+5.1f} cm", None),   # + 0.0 avoids "-0.0"
             (f"velocity: {info['velocity_cms']:5.1f} cm/s   fps: {clock.get_fps():4.1f}", None),
             (f"guide: {'on' if guide else 'off'}   rec: {'on' if rec else 'off'}", None),
         ]
@@ -244,6 +257,8 @@ def main():
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--scale", type=int, default=2, help="FPV window zoom")
     args = ap.parse_args()
+    if args.fps <= 0 or args.scale <= 0 or args.seconds <= 0:
+        ap.error("--fps, --scale and --seconds must be positive")
 
     sim = RCSim(args.track, fps=args.fps)
     cam = sim.camera.p

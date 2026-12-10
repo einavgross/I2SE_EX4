@@ -17,8 +17,6 @@ DEFAULTS = {
     "floor_margin_cm": 60,         # dark floor visible around the mat
     "lane_width_cm": 22,           # distance between the two black lines
     "line_width_cm": 1.5,
-    "dash_cm": [6, 6],             # dashed line: [dash length, gap]
-    "solid_side": "left",          # side of the solid line, relative to driving direction
     "px_per_cm": 6,                # resolution of the rendered top-down map
     "mat_color": [235, 235, 230],  # BGR
     "floor_color": [70, 75, 80],   # BGR
@@ -26,7 +24,7 @@ DEFAULTS = {
     "start_index": 0,              # start pose = this centerline sample
     # Dashed guide line along the lane center (a visual aid, drawn only in views
     # that ask for it; controller frames stay clean).
-    "guide_color": [215, 140, 35], # BGR (blue)
+    "guide_color": [25, 25, 25],   # BGR (black, like the edge lines)
     "guide_width_cm": 1.0,
     "guide_dash_cm": [4, 4],
 }
@@ -59,7 +57,7 @@ def _resample(curve, step_cm):
 
 
 class Track:
-    """A closed single-lane track: solid black line on one side, dashed on the other."""
+    """A closed single-lane track: solid black lines on both sides, dashed line in the middle."""
 
     def __init__(self, cfg):
         self.cfg = {**DEFAULTS, **cfg}
@@ -108,13 +106,10 @@ class Track:
         cv2.rectangle(img, (m0, m0), (m0 + int(mw * s), m0 + int(mh * s)), c["mat_color"], -1)
 
         half = self.lane_width / 2
-        sign = -1 if c["solid_side"] == "left" else 1
-        solid = self.center + sign * half * self.right
-        dashed = self.center - sign * half * self.right
         color = tuple(int(v) for v in c["line_color"])
-        cv2.polylines(img, [self._to_px(solid)], True, color, self._thick(c["line_width_cm"]),
-                      cv2.LINE_AA, self.SHIFT)
-        self._draw_dashed(img, dashed, c["dash_cm"], color, c["line_width_cm"])
+        edges = [self.center - half * self.right, self.center + half * self.right]  # left, right
+        cv2.polylines(img, [self._to_px(e) for e in edges], True, color,
+                      self._thick(c["line_width_cm"]), cv2.LINE_AA, self.SHIFT)
 
         guide = img.copy()
         self._draw_dashed(guide, self.center, c["guide_dash_cm"],

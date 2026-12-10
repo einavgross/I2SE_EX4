@@ -2,7 +2,6 @@
   "name": "oval",
   "mat_size_cm": [200, 120],
   "lane_width_cm": 24,
-  "solid_side": "right",
   "centerline": [
     [50, 20], [150, 20], [180, 60], [150, 100], [50, 100], [20, 60]
   ]

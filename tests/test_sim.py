@@ -46,9 +46,11 @@ def test_guide_view_differs_but_frame_stays_clean(sim):
     frame = sim.reset()
     guided = sim.view(guide=True)
     assert guided.shape == frame.shape
-    # The guide is blue; the controller frame has no strongly blue pixels.
-    blue = lambda im: ((im[..., 0].astype(int) - im[..., 2]) > 80).sum()
-    assert blue(guided) > 50 and blue(frame) == 0
+    # The guide (dashed middle line) is drawn only in the display view, so the view has
+    # dark pixels near the image center that the clean controller frame does not have.
+    h, w = frame.shape[:2]
+    mid = lambda im: (im[h // 2:, w // 2 - 20:w // 2 + 20].mean(axis=2) < 80).sum()
+    assert mid(guided) > 50 and mid(frame) == 0
 
 
 def test_manual_driver_springs_back_and_keeps_speed():
