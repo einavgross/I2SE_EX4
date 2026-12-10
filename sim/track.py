@@ -22,11 +22,13 @@ DEFAULTS = {
     "floor_color": [70, 75, 80],   # BGR
     "line_color": [25, 25, 25],    # BGR
     "start_index": 0,              # start pose = this centerline sample
-    # Dashed guide line along the lane center (a visual aid, drawn only in views
-    # that ask for it; controller frames stay clean).
+    # Dashed black middle line along the lane center: the line the autonomous car follows.
     "guide_color": [25, 25, 25],   # BGR (black, like the edge lines)
     "guide_width_cm": 1.0,
     "guide_dash_cm": [4, 4],
+    # true (default) = the middle line is painted on the mat, so the camera sees it.
+    # false = display-only guide (toggle with G); controllers then see only the edges.
+    "center_line_on_mat": True,
 }
 
 
@@ -84,6 +86,8 @@ class Track:
         mw, mh = c["mat_size_cm"]
         self.world_size = (mw + 2 * self.margin, mh + 2 * self.margin)
         self.image, self.guide_image = self._render()
+        if c["center_line_on_mat"]:
+            self.image = self.guide_image
 
     # ------------------------------------------------------------------ loading
     @classmethod

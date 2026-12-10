@@ -2,7 +2,8 @@
 
     python run_sim.py                     # manual driving (keyboard / mouse)
     python run_sim.py --track oval        # another track map (sim/tracks/oval.json)
-    python run_sim.py --auto              # start with the baseline autonomous controller
+    python run_sim.py --auto              # start in autonomous mode (lane follower)
+    python run_sim.py --auto --speed 60   # autonomous at 60 % (default 30 %)
     python run_sim.py --headless --seconds 60   # autonomous, no window, prints the score
     python run_sim.py --record            # save original/overlay video + CSV to runs/
 
@@ -11,7 +12,7 @@ Manual controls:
   UP / DOWN      raise / lower speed (speed is kept, like cruise control)
   0 .. 9         speed preset 0 % .. 90 %
   mouse          click or drag the Wheel / Speed bars
-  C center wheel   SPACE emergency stop   G guide line on/off   T clear trail
+  C center wheel   SPACE emergency stop   G guide on/off (display-only tracks)   T clear trail
   TAB autonomous on/off   R reset   ESC / Q quit
 """
 import argparse
@@ -95,9 +96,8 @@ def run_headless(sim, ctl, seconds, rec):
     for _ in range(int(seconds * sim.fps)):
         wheel, speed = ctl(frame)
         if rec:
-            view = sim.view(guide=True)
-            draw_controls(view, wheel, speed)
-            rec.write(frame, view, info["time"], info["frame"], wheel, speed)
+            overlay = ctl.annotate(frame.copy())        # yellow lane center + Wheel/Speed
+            rec.write(frame, overlay, info["time"], info["frame"], wheel, speed)
         frame, info = sim.step(wheel, speed)
     wall = time.perf_counter() - t0
     print(summary(info))
@@ -142,6 +142,7 @@ def run_window(sim, ctl, auto, rec, scale):
     frame = sim.reset()
     info = sim.info()
     estop, guide = False, True
+    on_mat = sim.track.cfg["center_line_on_mat"]    # then G has nothing to toggle
     # Fit the minimap into the side panel, so tall track maps don't push the bars off-screen.
     max_mini_h = H - 260                          # room left for the bars and status lines
     mini_w = side_w
@@ -203,12 +204,17 @@ def run_window(sim, ctl, auto, rec, scale):
         if estop:
             speed = 0.0
 
-        view = sim.view(guide)
-        big = cv2.resize(view, (fpv_w, fpv_h), interpolation=cv2.INTER_LINEAR)
-        draw_controls(big, wheel, speed)            # text drawn after zoom = sharp
-        if rec:
-            draw_controls(view, wheel, speed)
-            rec.write(frame, view, info["time"], info["frame"], wheel, speed)
+        def overlay(img):
+            """Autonomous: yellow computed lane center. Always: the Wheel/Speed sent."""
+            if auto:
+                ctl.annotate(img, draw_text=False)
+            draw_controls(img, wheel, speed)
+            return img
+
+        view = sim.view(guide)                      # (display-only guide, if not on mat)
+        big = overlay(cv2.resize(view, (fpv_w, fpv_h), interpolation=cv2.INTER_LINEAR))
+        if rec:                                     # recording: clean frame + overlay
+            rec.write(frame, overlay(frame.copy()), info["time"], info["frame"], wheel, speed)
         frame, info = sim.step(wheel, speed)
 
         # ---- draw
@@ -218,7 +224,9 @@ def run_window(sim, ctl, auto, rec, scale):
         draw_bar(pg, screen, font, wheel_bar, "Wheel", wheel, center_mark=True)
         draw_bar(pg, screen, font, speed_bar, "Speed", speed)
 
-        mode = "AUTONOMOUS (baseline)" if auto else "MANUAL"
+        mode = "MANUAL"
+        if auto:
+            mode = "AUTONOMOUS" + ("" if ctl.path is not None else " - LANE LOST")
         lines = [
             (f"mode: {mode}" + ("  [E-STOP]" if estop else ""), (255, 200, 80) if estop else (235, 235, 235)),
             (f"track: {sim.track.name}   time: {info['time']:6.1f} s", None),
@@ -228,7 +236,8 @@ def run_window(sim, ctl, auto, rec, scale):
              (255, 90, 90) if info["off_track"] else None),
             (f"lane offset: {info['lateral_offset_cm'] + 0.0:+5.1f} cm", None),   # + 0.0 avoids "-0.0"
             (f"velocity: {info['velocity_cms']:5.1f} cm/s   fps: {clock.get_fps():4.1f}", None),
-            (f"guide: {'on' if guide else 'off'}   rec: {'on' if rec else 'off'}", None),
+            (("middle line: on mat" if on_mat else f"guide: {'on' if guide else 'off'}")
+             + f"   rec: {'on' if rec else 'off'}", None),
         ]
         y = speed_bar[1] + 34
         for text, color in lines:
@@ -250,7 +259,9 @@ def run_window(sim, ctl, auto, rec, scale):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--track", default="default", help="track name in sim/tracks/ or path to a .json map")
-    ap.add_argument("--auto", action="store_true", help="start with the baseline autonomous controller")
+    ap.add_argument("--auto", action="store_true", help="start in autonomous mode (TAB toggles)")
+    ap.add_argument("--speed", type=float, default=30,
+                    help="autonomous speed %% (default 30; above 45 it slows to 45 in curves)")
     ap.add_argument("--headless", action="store_true", help="autonomous, no window, as fast as possible")
     ap.add_argument("--seconds", type=float, default=60, help="race length for --headless")
     ap.add_argument("--record", action="store_true", help="save videos + CSV to runs/")
@@ -259,10 +270,12 @@ def main():
     args = ap.parse_args()
     if args.fps <= 0 or args.scale <= 0 or args.seconds <= 0:
         ap.error("--fps, --scale and --seconds must be positive")
+    if not 0 < args.speed <= 100:
+        ap.error("--speed must be between 0 and 100")
 
     sim = RCSim(args.track, fps=args.fps)
     cam = sim.camera.p
-    ctl = LaneFollower(cam.width, cam.height)
+    ctl = LaneFollower(cam, fps=args.fps, max_speed=args.speed, min_speed=min(args.speed, 45.0))
     rec = Recorder(args.fps, (cam.width, cam.height)) if args.record else None
     try:
         if args.headless:

@@ -15,7 +15,7 @@ A lightweight, real-time 2D-to-FPV simulator for developing and testing the auto
   bicycle model  ◀── (wheel %, speed %) ◀──  your controller
 ```
 
-1. **Track** – a closed centerline (control points in cm) is smoothed into a spline. A white mat is drawn on a darker floor, with a **solid black line on both sides** of the lane. A **dashed black middle line** runs along the lane center for the whole track. It is a visual aid for driving and checking trajectories, and it is drawn only in the display view, never in the frames a controller gets.
+1. **Track** – a closed centerline (control points in cm) is smoothed into a spline. A white mat is drawn on a darker floor, with a **solid black line on both sides** of the lane. A **dashed black middle line** runs along the lane center for the whole track. It is painted on the mat, so it is in the camera frames, and the autonomous mode follows it.
 2. **FPV camera** – the mat is a flat plane, so a low, forward-tilted pinhole camera sees it through a single 3×3 **homography** built from the car's `(x, y, heading)`. One `cv2.warpPerspective` produces the frame. Above the horizon a plain "room wall" backdrop is drawn. A little blur and sensor noise make it look like real FPV video.
 3. **Car** – a kinematic **bicycle model** with:
    - a steering servo lag and a motor lag (first-order),
@@ -35,7 +35,8 @@ pip install -r requirements.txt
 
 python run_sim.py                          # drive it yourself (keyboard / mouse)
 python run_sim.py --track oval             # other track map
-python run_sim.py --auto                   # start with the baseline autonomous controller
+python run_sim.py --auto                   # start in autonomous mode (TAB toggles)
+python run_sim.py --auto --speed 60        # autonomous at 60 % (default 30 %)
 python run_sim.py --headless --seconds 60  # autonomous, no window, fast, prints the score
 python run_sim.py --record                 # save runs/<date_time>/original.mp4, overlay.mp4, commands.csv
 python -m pytest -q                        # tests
@@ -52,14 +53,14 @@ The car drives like an RC transmitter: the wheel springs back to center, and the
 | Mouse | Click or drag the **Wheel** / **Speed** bars. A wheel value set with the mouse stays until you steer with the keys or press `C`. |
 | `C` | Center the wheel |
 | `SPACE` | Emergency stop on/off |
-| `G` | Guide line on/off |
+| `G` | Guide line on/off (only on tracks with `center_line_on_mat: false`) |
 | `T` | Clear the trajectory trail |
-| `TAB` | Switch between manual and the autonomous baseline |
+| `TAB` | Switch between manual and autonomous (lane follower) |
 | `R` | Reset to the start |
 | `ESC` / `Q` | Quit |
 
 The window shows:
-- **Left:** the FPV view, with the dashed guide line and Wheel % / Speed %.
+- **Left:** the FPV view, with Wheel % / Speed % (and, in autonomous mode, the yellow followed line).
 - **Right:** a top-down map with the car and its **driven path** (green trail).
 - **Below the map:** the Wheel / Speed bars, then the live status: laps, lap time, off-track events, lane offset (cm) and velocity.
 
@@ -86,7 +87,7 @@ print(info["laps"], info["lap_times"], info["off_track_events"])
 | `sim.reset(pose=None)` | first frame. `pose=(x_cm, y_cm, heading_rad)` sets a custom start. |
 | `sim.step(wheel, speed, dt=None)` | `(frame, info)`. Advances `dt` seconds (default `1/fps`). |
 | `sim.info()` | the current `info` dict |
-| `sim.view(guide=True)` | the current FPV frame with the dashed guide line (for display only) |
+| `sim.view(guide=True)` | the current FPV frame for display. It adds the dashed line only on tracks with `center_line_on_mat: false`. |
 | `sim.render_topdown(width=400, guide=True, trail=True)` | top-down map with the car and its driven path (for display) |
 
 **Commands:**
@@ -104,11 +105,55 @@ print(info["laps"], info["lap_times"], info["off_track_events"])
 - `step()` uses a **fixed time step**, so results are repeatable. That is good for training and benchmarks.
 - For a live view, pace the loop at `sim.fps` (see `run_sim.py`).
 
-**Baseline controller:**
-- `controller/lane_follower.py` is a simple image-only lane follower (row scan with a PD steering law).
-- It shows how to plug a controller in. `LaneFollower.annotate()` can draw the lane center it detects.
-- In the simulator it does about 7 laps per minute on `default` and 9 on `oval`, with no off-track events.
-- It is a starting point, not the final racer.
+---
+
+## 3a. Autonomous mode (lane follower)
+
+`controller/lane_follower.py` drives the car by following **only the black dashed middle line**, using **only the FPV image** (no simulator ground truth). Turn it on with `TAB` in the window, or start with `--auto`.
+
+**Why only the dashed line?** The two solid edge lines look the same. A controller that also steers by the edges can lock onto the wrong one when the car is off-center, and then follow the edge off the track. The dashed line is the only line made of short, separate dashes, so following it cannot be confused.
+
+**How it works (each frame):**
+1. **Bird's-eye view.** The camera homography warps the FPV frame onto the mat, top-down at 3 px per cm. Sizes can now be measured in centimetres.
+2. **Dark blobs.** The black paint is thresholded and split into connected blobs.
+3. **Dashes only.** Only blobs the size of a dash are kept (1.5–8 cm long, at most 3 cm wide). The solid edge lines are long and run out of the camera's view, so they are dropped. So is the dark floor around the mat.
+   - If the car is so far off that no complete dash is visible, dash-sized pieces at the edge of the view are used to steer back.
+4. **Chain.** Starting with the dash nearest the car (or the one that continues last frame's line), it links each next dash 2–16 cm further on, in roughly the same direction. This chain is the middle line.
+5. **Target.** The point on the chain 28 cm from the car.
+6. **PD control.**
+   - Wheel = `50 + Kp·angle + Kd·d(angle)/dt`, where `angle` is the angle to the target in degrees (Kp = 1.1, Kd = 0.06).
+   - Speed: **30 % by default** (constant). Change it with `--speed`, e.g. `--speed 85`. Above 45 % it slows down to 45 % for large angles or sharp turns ahead.
+   - No reverse.
+   - If the line is lost for more than 0.5 s, Speed = 0.
+
+**On screen (autonomous):**
+- the followed middle line as a **yellow line**, with a dot on each dash,
+- the look-ahead target as a yellow circle,
+- **Wheel / Speed**,
+- "LANE LOST" in the status panel when no dash is found.
+
+The recorded `overlay.mp4` shows the same overlay on the camera frame. `commands.csv` logs `time, frame, wheel, speed` for every frame in both modes.
+
+**Results (60 s):**
+
+| Track | Speed | Start | Laps | Lap time | Off-track events |
+|-------|-------|-------|------|----------|------------------|
+| default | 30 % (default) | on the line | 3 | 16.3 s | 0 |
+| oval | 30 % (default) | on the line | 4 | 14.9 s | 0 |
+| default | `--speed 85` | on the line, or 8 cm right / 8 cm left / 6 cm right + 15° | 10 | 5.7 s | 0 |
+| oval | `--speed 85` | same starts | 12 | 4.8 s | 0 |
+
+- **Pushed off the track:** in the window, driving the car manually far to the right and then pressing `TAB` brings it back onto the dashed line with no off-track events.
+- **Different car settings:** it also stays on track with a 0.1 s command delay plus a 3° steering bias.
+- **Speed:** about 3 ms per frame on a laptop.
+
+**Tuning:** every number above is a constructor argument, for example:
+
+```python
+LaneFollower(sim.camera.p, kp=1.1, kd=0.06, max_speed=30, min_speed=30, lookahead_cm=28)
+```
+
+For the real car, pass `CameraParams` with the measured camera height, tilt and field of view.
 
 ---
 
@@ -140,6 +185,7 @@ A track is one JSON file in `sim/tracks/`. Copy one and edit it. Only `centerlin
 | `start_index` | Where the car starts along the centerline (one sample per 0.5 cm) |
 | `mat_color`, `floor_color`, `line_color` | BGR colors |
 | `guide_color`, `guide_width_cm`, `guide_dash_cm` | The dashed middle line (default: black, 1 cm wide, `[4, 4]` = 4 cm dash, 4 cm gap) |
+| `center_line_on_mat` | `true` (default): the dashed middle line is painted on the mat, and the autonomous mode follows it. `false`: it is a display-only guide (`G` toggles it), and the autonomous mode has no line to follow. |
 
 **Tip:** keep every curve's radius larger than half the lane width. If you don't, the inner line folds over itself.
 
@@ -183,7 +229,7 @@ sim/
   simulator.py    RCSim – the API above, lap counting, off-track detection
   tracks/         default.json, oval.json
 controller/
-  lane_follower.py  baseline image-only controller + overlay drawing
+  lane_follower.py  autonomous lane follower (image only) + yellow overlay drawing
 run_sim.py        manual driving demo + autonomous runner (window, headless, recording)
 tests/test_sim.py
 ```

@@ -63,7 +63,7 @@ A mini RC car carries a small first-person-view (FPV) camera and streams video o
 | 2 | Software Requirements Specification | [docs/SRS.md](docs/SRS.md) |
 | 3 | Technical review of simulations | `docs/` (TBD) |
 | 4 | Simulation (chosen / built) | [sim/](sim/), [docs/SIMULATOR.md](docs/SIMULATOR.md) |
-| 5 | Control-loop framework | TBD |
+| 5 | Control-loop framework | [controller/](controller/), [docs/SIMULATOR.md](docs/SIMULATOR.md#3a-autonomous-mode-lane-follower) |
 | 6 | Video overlay tool (lane center + Wheel/Speed) | TBD |
 | 7 | Training mechanism & benchmark | TBD |
 | 8 | Testing strategy | TBD |
@@ -93,7 +93,7 @@ A mini RC car carries a small first-person-view (FPV) camera and streams video o
 
 ## 4. Quick Start – Simulator
 
-A lightweight 2D-to-FPV simulator: a top-down track map is turned into a low-angle front camera view with a homography, and a simple RC car model drives on it. A dashed guide line marks the lane center along the whole track. Drive it yourself first, then plug in a controller that gets camera frames and sends back `(wheel, speed)`.
+A lightweight 2D-to-FPV simulator: a top-down track map is turned into a low-angle front camera view with a homography, and a simple RC car model drives on it. A black dashed middle line runs along the lane center; in autonomous mode (`TAB`) the car follows it on its own. Drive it yourself first, then plug in your own controller that gets camera frames and sends back `(wheel, speed)`.
 
 ### 4.1 One-time setup (first time only)
 
@@ -130,7 +130,7 @@ A lightweight 2D-to-FPV simulator: a top-down track map is turned into a low-ang
    | `0` … `9` | Speed preset (0 % … 90 %) |
    | Mouse | Drag the Wheel / Speed bars |
    | `SPACE` | Emergency stop |
-   | `G` | Guide line on/off |
+   | `G` | Guide line on/off (only on tracks with `center_line_on_mat: false`) |
    | `T` | Clear the trail |
    | `TAB` | Autonomous on/off |
    | `R` | Reset |
@@ -143,7 +143,8 @@ A lightweight 2D-to-FPV simulator: a top-down track map is turned into a low-ang
 
 ```bash
 python run_sim.py --track oval             # use another track map (from sim/tracks/)
-python run_sim.py --auto                   # start with the baseline autonomous controller
+python run_sim.py --auto                   # start in autonomous mode (TAB toggles)
+python run_sim.py --auto --speed 60        # autonomous at 60 % (default 30 %)
 python run_sim.py --record                 # also save original video, overlay video and CSV to runs/<date_time>/
 python run_sim.py --headless --seconds 60  # 1-minute autonomous race, no window, prints laps
 python run_sim.py --help                   # list all options
@@ -182,7 +183,7 @@ Full details are in [docs/SIMULATOR.md](docs/SIMULATOR.md): the API, the track m
 - [x] SRS document
 - [ ] Technical review of related simulations
 - [x] Construct the simulation (first version – calibrate to the real car)
-- [ ] Control-loop framework in simulation
+- [x] Control-loop framework in simulation (autonomous lane follower)
 - [ ] Overlay on real RC car video (lane center + Wheel + Speed)
 - [ ] Training mechanism & benchmark
 - [ ] Testing strategy
