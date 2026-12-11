@@ -34,7 +34,7 @@ class Recorder:
     def __init__(self, fps, size, root=Path(__file__).resolve().parent / "runs"):
         self.dir = Path(root) / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         self.dir.mkdir(parents=True, exist_ok=True)
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        fourcc = cv2.VideoWriter.fourcc(*"mp4v")
         self.orig = cv2.VideoWriter(str(self.dir / "original.mp4"), fourcc, fps, size)
         self.over = cv2.VideoWriter(str(self.dir / "overlay.mp4"), fourcc, fps, size)
         if not (self.orig.isOpened() and self.over.isOpened()):
