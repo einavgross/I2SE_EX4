@@ -256,6 +256,8 @@ sim/
 controller/
   lane_follower.py  autonomous lane follower (image only) + yellow overlay drawing
 run_sim.py        manual driving demo + autonomous runner (window, headless, recording)
+run_video.py      the same lane follower on a real FPV video (overlay video + CSV) - see README 4.6
+controller/ego_motion.py  measures the car's real Wheel % and Speed % from video (visual odometry)
 tests/test_sim.py
 ```
 

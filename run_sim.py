@@ -28,17 +28,25 @@ from controller import LaneFollower, draw_controls
 from sim import RCSim
 
 
+def open_video_writer(path, fps, size):
+    """MP4 writer. H.264 ('avc1') plays everywhere (VS Code, browsers, Windows);
+    'mp4v' is the fallback when this OpenCV build has no H.264 encoder."""
+    for codec in ("avc1", "mp4v"):
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*codec), fps, size)
+        if writer.isOpened():
+            return writer
+        writer.release()
+    raise RuntimeError(f"Cannot write video {path}: no H.264 or mp4v encoder in OpenCV")
+
+
 class Recorder:
     """Saves runs/<date_time>/original.mp4, overlay.mp4 and commands.csv (SRS FR-18..21)."""
 
     def __init__(self, fps, size, root=Path(__file__).resolve().parent / "runs"):
         self.dir = Path(root) / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         self.dir.mkdir(parents=True, exist_ok=True)
-        fourcc = cv2.VideoWriter.fourcc(*"mp4v")
-        self.orig = cv2.VideoWriter(str(self.dir / "original.mp4"), fourcc, fps, size)
-        self.over = cv2.VideoWriter(str(self.dir / "overlay.mp4"), fourcc, fps, size)
-        if not (self.orig.isOpened() and self.over.isOpened()):
-            raise RuntimeError(f"Cannot write mp4 video to {self.dir} (OpenCV mp4v codec unavailable)")
+        self.orig = open_video_writer(self.dir / "original.mp4", fps, size)
+        self.over = open_video_writer(self.dir / "overlay.mp4", fps, size)
         self.csv_file = open(self.dir / "commands.csv", "w", newline="")
         self.csv = csv.writer(self.csv_file)
         self.csv.writerow(["time", "frame", "wheel", "speed"])

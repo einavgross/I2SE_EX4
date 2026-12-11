@@ -64,7 +64,7 @@ A mini RC car carries a small first-person-view (FPV) camera and streams video o
 | 3 | Technical review of simulations | `docs/` (TBD) |
 | 4 | Simulation (chosen / built) | [sim/](sim/), [docs/SIMULATOR.md](docs/SIMULATOR.md) |
 | 5 | Control-loop framework | [controller/](controller/), [docs/SIMULATOR.md](docs/SIMULATOR.md#3a-autonomous-mode-lane-follower) |
-| 6 | Video overlay tool (lane center + Wheel/Speed) | TBD |
+| 6 | Video overlay tool (lane center + Wheel/Speed) | [run_video.py](run_video.py), section 4.6 below |
 | 7 | Training mechanism & benchmark | TBD |
 | 8 | Testing strategy | TBD |
 | 9 | Race recordings (original video, overlay video, CSV) | TBD |
@@ -176,6 +176,36 @@ while True:
 
 Full details are in [docs/SIMULATOR.md](docs/SIMULATOR.md): the API, the track map format and the car/camera parameters.
 
+### 4.6 Run the lane follower on a real FPV video
+
+`run_video.py` is separate from the simulator. It runs the **same lane follower and controller** on a video recorded from the real car's camera:
+
+```bash
+python run_video.py vids/7.mp4              # preview window (SPACE pause, ESC stop) + save results
+python run_video.py vids/7.mp4 --no-show    # no window, faster
+```
+
+For every frame it finds the black dashed middle line, draws the computed lane center in **yellow**, and measures what the car in the video is actually doing: its **Wheel** and **Speed**. It saves to `runs/<video>_<date_time>/`:
+
+| File | Content |
+|------|---------|
+| `original.mp4` | the input video (copied) |
+| `overlay_<n>.mp4` | the yellow followed line + the car's measured Wheel % / Speed % on every frame, named after the original (`overlay_7.mp4` for `7.mp4`) |
+| `commands.csv` | `time, frame, wheel, speed`, one row per original video frame (measured Wheel % and Speed %) |
+
+**Results:**
+- `vids/7.mp4` (899 frames): the dashed line is found in 88 % of frames.
+- `vids/6.mp4` (595 frames): 74 %. In the remaining frames the car in the video is far off the line, so no yellow line is drawn (state `LOST`).
+- Processing speed: about 25 frames/s, which is about real time.
+
+**Notes:**
+- **Open loop.** In these videos a person drove the car, so the numbers describe what that car did, not what our controller would send. The lane follower only finds and draws the line, and its search behaviour is off.
+- **Wheel and Speed are measured, not commanded** ([controller/ego_motion.py](controller/ego_motion.py)). Corners on the floor in front of the car (dash corners, line edges) are tracked from frame to frame and mapped to the ground in cm. How fast the ground moves backward gives the car's speed, which is converted to Speed % with the car model (10 % dead band, 120 cm/s at 100 %). How fast the ground rotates gives the turn rate. The car model turns this into Wheel %: turn rate = speed × tan(steer angle) / wheelbase. A car can only turn while it rolls, so the turn rate also gives a minimum speed. When the car stands still its steering can't be seen, so the last Wheel is kept. In the simulator the typical error is about 2–4 points for both. On the real videos Speed reads 0 % while the car stands still and about 11–27 % while it drives, and Wheel goes low when the view turns left and high when it turns right.
+- **Camera calibration** is in `CAMERA` at the top of `run_video.py`:
+  - **Measured from the video:** the tilt (1.6°), from where the lane edges meet.
+  - **Assumed:** the field of view (120°) and the camera height (6 cm). Measure the real car and update them. The measured speed scales with the camera height. Speed % also depends on the car's real top speed, and Wheel % on its wheelbase and steering lock (`CarParams` in `sim/car.py`). If the camera height is too low, the speed comes out too low and the Wheel too extreme.
+- **Track settings** are in `CONTROLLER`, next to `CAMERA`. The hand-drawn track has dashes about 3.4 cm apart, which was measured.
+
 ---
 
 ## 5. Project Roadmap
@@ -184,7 +214,7 @@ Full details are in [docs/SIMULATOR.md](docs/SIMULATOR.md): the API, the track m
 - [ ] Technical review of related simulations
 - [x] Construct the simulation (first version – calibrate to the real car)
 - [x] Control-loop framework in simulation (autonomous lane follower)
-- [ ] Overlay on real RC car video (lane center + Wheel + Speed)
+- [x] Overlay on real RC car video (lane center + Wheel + Speed) – first version, calibrate the camera
 - [ ] Training mechanism & benchmark
 - [ ] Testing strategy
 - [ ] Races with full recordings (video, overlay video, CSV)

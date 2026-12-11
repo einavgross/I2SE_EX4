@@ -62,12 +62,16 @@ class LaneFollower:
                  max_speed=30.0, min_speed=30.0, slow_angle_deg=30.0, slow_turn_deg=90.0,
                  # search when the line is lost
                  car=None, hold_s=0.3, search_speed=25.0, search_kp=1.5, reach_cm=6.0,
-                 edge_min_len_cm=8.0, scan_straight_s=1.5, search_timeout_s=30.0):
+                 edge_min_len_cm=8.0, scan_straight_s=1.5, search_timeout_s=30.0,
+                 search=True):
         cam = replace(camera or CameraParams(), noise_std=0, blur=0)
         self.car = car or CarParams()        # nominal car model, for dead reckoning only
         self.hold_s, self.search_speed, self.search_kp = hold_s, search_speed, search_kp
         self.reach, self.edge_min_len = reach_cm, edge_min_len_cm
         self.scan_straight_s, self.search_timeout = scan_straight_s, search_timeout_s
+        # search=False (e.g. a recorded video, where the commands are never applied, so
+        # dead reckoning means nothing): when the line is lost just hold the last command.
+        self.search_enabled = search
         self.cam_w, self.cam_h = cam.width, cam.height
         self.H_ground = FPVCamera(cam).homography(0.0, 0.0, 0.0, 1.0)  # (fwd, right) cm -> px
         self.dt = 1.0 / fps
@@ -110,7 +114,7 @@ class LaneFollower:
 
     def resume(self):
         """Start (or restart) autonomous control, keeping the memory of the line."""
-        self.prev_angle = 0.0
+        self.prev_angle = None      # no derivative on the first frame after a (re)start
         self.lost_time = 0.0
         self.search_time = 0.0
         self.scan_turned, self.scan_straight = 0.0, 0.0
@@ -189,10 +193,20 @@ class LaneFollower:
             i = int(cand[np.argmin(dist[cand])])
         path = [dashes[i]]
         used = {i}
-        u = dashes[i] / (dist[i] + 1e-9)                # first direction: away from the car
-        if self.path is not None and len(self.path) > 1:
+        if self.path is not None and len(self.path) > 1:  # first direction: as last frame
             d = self.path[1] - self.path[0]
             u = d / (math.hypot(*d) + 1e-9)
+        else:                                           # ...or toward the nearest dash
+            v = dashes - dashes[i]
+            L = np.hypot(v[:, 0], v[:, 1])
+            L[i] = np.inf
+            j = int(np.argmin(L))
+            if L[j] <= self.link[1]:
+                u = v[j] / L[j]
+                if u[0] < 0:                            # along the line, pointing forward
+                    u = -u
+            else:
+                u = dashes[i] / (dist[i] + 1e-9)        # lone dash: away from the car
         cos_max = math.cos(math.radians(self.link_turn))
         while True:
             v = dashes - path[-1]
@@ -254,7 +268,7 @@ class LaneFollower:
                                                              math.sin(self.odo[2])])
         d = d / (math.hypot(*d) + 1e-9)
         wrong = False
-        if self.memory and len(self.path) >= 3:         # same direction as before?
+        if self.search_enabled and self.memory and len(self.path) >= 3:   # same direction?
             mem = np.array(self.memory)
             near = np.hypot(*(mem[:, :2] - pts[0]).T) < 15
             if near.any():
@@ -312,7 +326,7 @@ class LaneFollower:
 
     def _search(self, turned):
         self.lost_time += self.dt
-        if self.lost_time <= self.hold_s:               # short gap: keep going, slower
+        if self.lost_time <= self.hold_s or not self.search_enabled:   # hold, slower
             self.state = "LOST"
             self.target = None
             return self.wheel, min(self.speed, self.search_speed)
@@ -374,7 +388,7 @@ class LaneFollower:
             fwd, right = pts[k]
         self.target = (float(fwd), float(right))
         angle = math.degrees(math.atan2(right, max(fwd, 1e-6)))   # + = target to the right
-        d_angle = (angle - self.prev_angle) / self.dt
+        d_angle = 0.0 if self.prev_angle is None else (angle - self.prev_angle) / self.dt
         self.prev_angle = angle
         self.wheel = float(np.clip(50 + self.kp * angle + self.kd * d_angle, 0, 100))
 

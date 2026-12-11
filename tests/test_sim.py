@@ -178,3 +178,39 @@ def test_recording_writes_one_csv_row_per_frame(tmp_path):
     assert len(rows) == 1 + 2 * s.fps
     assert [int(r[1]) for r in rows[1:4]] == [0, 1, 2]
     assert (rec.dir / "original.mp4").stat().st_size > 0 and (rec.dir / "overlay.mp4").stat().st_size > 0
+
+
+def test_ego_motion_measures_wheel_and_speed():
+    """Wheel % and Speed % measured from the camera frames match what the sim car does."""
+    from controller.ego_motion import EgoMotion
+    sim = RCSim("default")
+    ctl = LaneFollower(sim.camera.p, max_speed=85, min_speed=30)
+    em = EgoMotion(sim.camera.p, fps=30)
+    frame = sim.reset()
+    assert em.update(frame) == 0 and em.speed_percent() == 0          # standing still
+    werr, serr = [], []
+    for i in range(300):
+        wheel, _ = ctl(frame)
+        frame, info = sim.step(wheel, 30 if i < 150 else 70)
+        em.update(frame)
+        if i % 150 > 30:                                              # after speed changes settle
+            werr.append(em.wheel_percent() - (50 + 50 * np.degrees(sim.car.steer) / 30))
+            serr.append(em.speed_percent() - (10 + 90 * info["velocity_cms"] / 120))
+    assert np.median(np.abs(werr)) < 8 and np.median(np.abs(serr)) < 5
+
+
+VIDEO = __import__("pathlib").Path(__file__).resolve().parent.parent / "vids" / "7.mp4"
+
+
+@pytest.mark.skipif(not VIDEO.exists(), reason="vids/7.mp4 not available")
+def test_real_video_overlay_and_csv(tmp_path):
+    import csv
+    import cv2
+    from run_video import process
+    out = process(VIDEO, tmp_path, show=False)
+    n = int(cv2.VideoCapture(str(VIDEO)).get(cv2.CAP_PROP_FRAME_COUNT))
+    rows = list(csv.reader(open(out / "commands.csv")))
+    assert rows[0] == ["time", "frame", "wheel", "speed"] and len(rows) == 1 + n
+    assert all(0 <= float(r[2]) <= 100 and 0 <= float(r[3]) <= 100 for r in rows[1:])
+    assert int(cv2.VideoCapture(str(out / "overlay_7.mp4")).get(cv2.CAP_PROP_FRAME_COUNT)) == n
+    assert (out / "original.mp4").stat().st_size == VIDEO.stat().st_size
