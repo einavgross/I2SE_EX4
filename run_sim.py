@@ -170,7 +170,7 @@ def run_window(sim, ctl, auto, rec, scale):
                 elif k == pg.K_TAB:
                     auto = not auto
                     if auto:
-                        ctl.reset()                 # drop stale state from an earlier auto run
+                        ctl.resume()                # keeps the memory of where the line was
                     else:                           # manual takes over at the current command
                         driver.wheel, driver.speed = ctl.wheel, ctl.speed
                     driver.spring = True
@@ -200,9 +200,14 @@ def run_window(sim, ctl, auto, rec, scale):
         driver.update(keys[pg.K_LEFT], keys[pg.K_RIGHT], keys[pg.K_UP], keys[pg.K_DOWN], dt)
         if estop:
             driver.speed = 0.0                      # no hidden speed build-up during e-stop
-        wheel, speed = ctl(frame) if auto else (driver.wheel, driver.speed)
+        if auto:
+            wheel, speed = ctl(frame)
+        else:
+            ctl.see(frame)                          # remember the line while driving by hand
+            wheel, speed = driver.wheel, driver.speed
         if estop:
             speed = 0.0
+        ctl.commanded(wheel, speed)                 # dead reckoning uses what was really sent
 
         def overlay(img):
             """Autonomous: yellow computed lane center. Always: the Wheel/Speed sent."""
@@ -226,7 +231,7 @@ def run_window(sim, ctl, auto, rec, scale):
 
         mode = "MANUAL"
         if auto:
-            mode = "AUTONOMOUS" + ("" if ctl.path is not None else " - LANE LOST")
+            mode = "AUTONOMOUS" + ("" if ctl.state == "FOLLOW" else f" - {ctl.state}")
         lines = [
             (f"mode: {mode}" + ("  [E-STOP]" if estop else ""), (255, 200, 80) if estop else (235, 235, 235)),
             (f"track: {sim.track.name}   time: {info['time']:6.1f} s", None),

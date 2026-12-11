@@ -124,15 +124,40 @@ print(info["laps"], info["lap_times"], info["off_track_events"])
    - Wheel = `50 + Kp·angle + Kd·d(angle)/dt`, where `angle` is the angle to the target in degrees (Kp = 1.1, Kd = 0.06).
    - Speed: **30 % by default** (constant). Change it with `--speed`, e.g. `--speed 85`. Above 45 % it slows down to 45 % for large angles or sharp turns ahead.
    - No reverse.
-   - If the line is lost for more than 0.5 s, Speed = 0.
+   - If the line is lost, the car **searches** for it (see below).
 
 **On screen (autonomous):**
 - the followed middle line as a **yellow line**, with a dot on each dash,
 - the look-ahead target as a yellow circle,
 - **Wheel / Speed**,
-- "LANE LOST" in the status panel when no dash is found.
+- the search state in orange (`LOST`, `SEARCH: going back`, `SEARCH: limit lines`, `SEARCH: scanning`, `TURNING AROUND`, `SEARCH FAILED - STOPPED`), also shown in the status panel, with an orange circle at the search target.
 
 The recorded `overlay.mp4` shows the same overlay on the camera frame. `commands.csv` logs `time, frame, wheel, speed` for every frame in both modes.
+
+**Searching when the line is lost**
+
+This happens, for example, when you drive off the track by hand and then press `TAB`. The car does not know the map. It uses only what a real car knows: its camera and the commands it sent.
+
+- **Dead reckoning.** From the Wheel/Speed commands actually sent, it estimates how it moved. This happens in manual mode too: the controller watches while you drive. It remembers where it last clearly saw the dashed line, and in which direction it was racing.
+- **Short gap (≤ 0.3 s): `LOST`.** It keeps the wheel and slows to 25 %.
+- **Then the search, in this order:**
+  1. **`SEARCH: going back`.** It drives back to the remembered line, aiming 15 cm further along it in the race direction. If that point is behind, it U-turns at full lock (there is no reverse). A remembered point it reaches without seeing the line is forgotten.
+  2. **`SEARCH: limit lines`.** No memory left, but a solid edge line is in view. It drives to the edge line. The dashed line is half a lane further on, so it comes into view.
+  3. **`SEARCH: scanning`.** Nothing seen and nothing remembered. It circles at full lock to look all around, drives straight for 1.5 s, and repeats.
+- **`TURNING AROUND`.** If it finds the line facing *against* the remembered race direction, it U-turns before following.
+- **`SEARCH FAILED - STOPPED`.** If nothing is found within 30 s, it stops (Speed 0) for safety.
+
+| Situation | Back on the line | Afterwards |
+|-----------|------------------|------------|
+| Driven off by hand (23–76 cm off the track, even off the mat), then `TAB` | within 8 s (10 test cases) | same race direction, no off-track events |
+| Fresh start, no memory: placed in the infield, beside the track, on the floor, in a mat corner | within 6 s (10 test cases) | follows the line in the direction it happens to find. With no memory it cannot know the race direction. |
+
+**Search settings** (constructor arguments):
+- `search_speed=25`
+- `hold_s=0.3`
+- `search_timeout_s=30`
+- `scan_straight_s=1.5`
+- `car=CarParams()`: the nominal car model used for dead reckoning. Set it to the real car's measured values.
 
 **Results (60 s):**
 

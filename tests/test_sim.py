@@ -108,14 +108,53 @@ def test_default_speed_30_percent_passes_one_lap_under_a_minute(track):
     assert max(speeds) == 30
 
 
-def test_controller_outputs_in_range_and_stops_when_lane_lost(sim):
-    ctl = LaneFollower(sim.camera.p)
+def test_lost_line_searches_then_stops_after_timeout(sim):
+    ctl = LaneFollower(sim.camera.p, search_timeout_s=2.0)
     wheel, speed = ctl(sim.reset())
     assert 0 <= wheel <= 100 and 0 < speed <= 100
-    blank = np.full_like(sim.frame, 235)        # white mat, no lines at all
-    for _ in range(sim.fps):                    # 1 s without a lane
+    blank = np.full_like(sim.frame, 235)        # white mat, no lines anywhere
+    states = set()
+    for _ in range(3 * sim.fps):
         wheel, speed = ctl(blank)
-    assert speed == 0
+        states.add(ctl.state)
+    assert any(s.startswith("SEARCH") for s in states)   # it searched (moving) first...
+    assert speed == 0 and ctl.state.startswith("SEARCH FAILED")   # ...then stopped safely
+
+
+def test_pushed_off_by_hand_goes_back_and_keeps_race_direction():
+    """Manual: drive off the track (the controller only watches), then autonomous again."""
+    s = RCSim("default")
+    ctl = LaneFollower(s.camera.p)
+    frame = s.reset()
+    for _ in range(3 * s.fps):                  # racing autonomously
+        frame, _ = s.step(*ctl(frame))
+    for _ in range(2 * s.fps):                  # by hand: hard left, far off the track
+        ctl.see(frame)
+        ctl.commanded(25, 40)
+        frame, info = s.step(25, 40)
+    assert abs(info["lateral_offset_cm"]) > 30
+    ctl.resume()                                # TAB -> autonomous
+    for _ in range(10 * s.fps):                 # search and get back on the line
+        frame, info = s.step(*ctl(frame))
+    assert ctl.state == "FOLLOW" and abs(info["lateral_offset_cm"]) < 8
+    p0, off0 = info["progress"], info["off_track_events"]
+    for _ in range(20 * s.fps):
+        frame, info = s.step(*ctl(frame))
+    assert info["progress"] - p0 > 0.8          # same direction as before, ~1 lap
+    assert info["off_track_events"] == off0     # and it stays in the lane
+
+
+def test_without_memory_finds_the_line_from_the_infield():
+    s = RCSim("default")
+    m = s.track.margin
+    ctl = LaneFollower(s.camera.p)              # fresh: no memory, must search
+    frame = s.reset((m + 100, m + 70, -np.pi / 2))
+    states = set()
+    for _ in range(15 * s.fps):
+        frame, info = s.step(*ctl(frame))
+        states.add(ctl.state)
+    assert "SEARCH: scanning" in states or "SEARCH: limit lines" in states
+    assert ctl.state == "FOLLOW" and abs(info["lateral_offset_cm"]) < 8
 
 
 def test_overlay_draws_yellow_center_line(sim):
