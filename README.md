@@ -206,6 +206,37 @@ For every frame it finds the black dashed middle line, draws the computed lane c
   - **Assumed:** the field of view (120°) and the camera height (6 cm). Measure the real car and update them. The measured speed scales with the camera height. Speed % also depends on the car's real top speed, and Wheel % on its wheelbase and steering lock (`CarParams` in `sim/car.py`). If the camera height is too low, the speed comes out too low and the Wheel too extreme.
 - **Track settings** are in `CONTROLLER`, next to `CAMERA`. The hand-drawn track has dashes about 3.4 cm apart, which was measured.
 
+### 4.7 Drive the real car and see its camera
+
+[run_car.py](run_car.py) finds the real car (WLtoys 1:64 FPV, Wi-Fi name `WL_FPV_CAR_...`), shows its live camera and lets you drive it with the keyboard.
+
+1. **While you still have internet**, install the libraries: `pip install -r requirements.txt`.
+2. Turn the car on. Close the phone app (only one device should control the car).
+3. Connect the computer's Wi-Fi to `WL_FPV_CAR_...`. "No internet" is normal.
+4. First time: test the connection. This never moves the car: `python run_car.py --check`
+5. Drive: `python run_car.py`. For the first drive, **hold the car's wheels off the ground**.
+
+You can also start the program first and connect the Wi-Fi later. To practise without a car, run `python run_car.py --demo`: it drives a pretend car (the simulator, so no reverse) through the same network protocol.
+
+| Key | Action |
+|-----|--------|
+| `↑` / `↓` | Raise / lower the speed. The speed is kept. `↓` stops at 0; release and press it again for reverse. |
+| `←` / `→` | Steer. The wheel springs back to center. |
+| `1` … `9`, `0` | Speed limit 10 % … 90 %, 100 % (starts at 30 %) |
+| `,` / `.` | Steering trim, if the car does not drive straight |
+| `SPACE` | Emergency stop on/off. The speed goes back to 0. |
+| `ESC` | Quit (stops the car) |
+
+The car is also told to stop, and the speed goes back to 0, when the window loses focus, the video is lost or the program stops responding.
+
+| Problem | Fix |
+|---------|-----|
+| Stays on "Searching" | The computer is not on the car's Wi-Fi. Windows may have switched back to your home network. |
+| Stays on "Car found, waiting for video" | Windows Firewall is probably blocking the video: allow Python on **public** networks. |
+| "UDP port 1234 is busy" | Close the other program that shows the car's video. |
+
+In code: `link = CarLink().start()`, then `frame, number = link.latest()` and `link.drive(wheel, speed)` ([car/link.py](car/link.py)). Wheel and Speed use the same percent scale as the simulator. The protocol is described in [car/protocol.py](car/protocol.py).
+
 ---
 
 ## 5. Project Roadmap
