@@ -214,3 +214,107 @@ def test_real_video_overlay_and_csv(tmp_path):
     assert all(0 <= float(r[2]) <= 100 and 0 <= float(r[3]) <= 100 for r in rows[1:])
     assert int(cv2.VideoCapture(str(out / "overlay_7.mp4")).get(cv2.CAP_PROP_FRAME_COUNT)) == n
     assert (out / "original.mp4").stat().st_size == VIDEO.stat().st_size
+
+
+@pytest.mark.parametrize("track", ["default", "oval"])
+def test_finds_left_and_right_limits(track):
+    """The solid lines: on the correct side, ~half a lane from the car; lane width learned."""
+    s = RCSim(track)
+    ctl = LaneFollower(s.camera.p, lane_width_cm=18)     # start from a wrong lane width
+    frame = s.reset()
+    errors = {"left": [], "right": []}
+    for _ in range(10 * s.fps):
+        wheel, speed = ctl(frame)
+        offset = s.info()["lateral_offset_cm"]
+        for side, sign in (("left", -1), ("right", 1)):
+            line = ctl.limits[side]
+            assert line is not None
+            near = line[np.argmin(np.hypot(line[:, 0], line[:, 1]))]
+            errors[side].append(near[1] - (sign * s.track.lane_width / 2 - offset))
+        frame, _ = s.step(wheel, speed)
+    for e in errors.values():
+        assert np.median(np.abs(e)) < 2.5
+    assert abs(ctl.lane_width - s.track.lane_width) < 3
+
+
+def test_follows_limits_while_dashes_are_missing_then_searches():
+    """Dashes gone for 1 s (e.g. glare): keep the lane between the limits. Gone for good:
+    after limit_hold_s the limits are no longer trusted (from off the track a line can't
+    be told left from right)."""
+    import json
+    from sim.track import TRACKS_DIR
+    cfg = json.load(open(TRACKS_DIR / "default.json"))
+    s, s_plain = RCSim("default"), RCSim(Track({**cfg, "center_line_on_mat": False}))
+    ctl = LaneFollower(s.camera.p)
+    frame = s.reset()
+    s_plain.reset()
+    states, offsets = [], []
+    for i in range(6 * s.fps):
+        wheel, speed = ctl(frame)
+        states.append(ctl.state)
+        offsets.append(abs(s.info()["lateral_offset_cm"]))
+        frame, info = s.step(wheel, speed)
+        plain, _ = s_plain.step(wheel, speed)
+        if 2 * s.fps <= i < 3 * s.fps:                  # dashes missing for 1 s
+            frame = plain
+    gap = states[2 * s.fps + 1:3 * s.fps + 1]
+    assert gap.count("FOLLOW LIMITS") > 0.9 * len(gap)
+    assert max(offsets) < 6 and info["off_track_events"] == 0
+    assert states[-1] == "FOLLOW"
+
+    for _ in range(3 * s.fps):                          # dashes gone for good
+        s_plain.step(*ctl(s_plain.frame))
+    assert ctl.state != "FOLLOW LIMITS" and ctl.limits == {"left": None, "right": None}
+
+
+def test_overlay_draws_left_blue_and_right_red_limits(sim):
+    ctl = LaneFollower(sim.camera.p)
+    frame = sim.reset()
+    ctl(frame)
+    out = ctl.annotate(frame.copy(), draw_text=False)
+    blue = (out[..., 0] > 200) & (out[..., 2] < 100)
+    red = (out[..., 2] > 200) & (out[..., 0] < 100) & (out[..., 1] < 100)
+    assert blue.sum() > 30 and red.sum() > 30
+    rows = [r for r in range(out.shape[0]) if blue[r].any() and red[r].any()]
+    assert len(rows) > 10                               # on every row: blue left of red
+    assert all(np.flatnonzero(blue[r]).max() < np.flatnonzero(red[r]).min() for r in rows)
+
+
+def test_race_is_saved_with_overlay_and_commands(tmp_path):
+    """Every autonomous run (TAB on until it ends) is saved: video, overlay, commands."""
+    import csv
+    import cv2
+    from run_car import Autopilot, demo_lane_follower
+    s = RCSim("default", fps=25)
+    pilot = Autopilot(demo_lane_follower, races_dir=tmp_path)
+    frame, number = s.reset(), 0
+
+    def drive(seconds, auto):
+        nonlocal frame, number
+        for _ in range(int(seconds * 25)):
+            wheel, speed = pilot.update(cv2.resize(frame, (640, 480)), number, auto, 30, (50, 0))
+            frame, _ = s.step(wheel, speed)
+            number += 1
+
+    drive(0.5, auto=False)                              # manual: no race
+    assert not list(tmp_path.iterdir())
+    pilot.start()
+    drive(2, auto=True)                                 # race 1
+    drive(0.5, auto=False)                              # auto off: race 1 is saved
+    pilot.start()
+    drive(1, auto=True)                                 # race 2, ended by quitting
+    pilot.end_race()
+
+    races = sorted(tmp_path.iterdir())
+    assert len(races) == 2
+    for race, frames in zip(races, (50, 25)):
+        rows = list(csv.reader(open(race / "commands.csv")))
+        assert rows[0] == ["time", "frame", "wheel", "speed"] and len(rows) == 1 + frames
+        assert [int(r[1]) for r in rows[1:]] == list(range(frames))
+        assert all(0 <= float(r[3]) <= 30 for r in rows[1:])
+        for video in ("original.mp4", "overlay.mp4"):
+            cap = cv2.VideoCapture(str(race / video))
+            assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == frames
+            assert (cap.get(3), cap.get(4)) == (640, 480)
+        ok, over = cv2.VideoCapture(str(race / "overlay.mp4")).read()
+        assert ok and ((over[..., 2] > 200) & (over[..., 1] > 200) & (over[..., 0] < 80)).sum() > 50   # yellow

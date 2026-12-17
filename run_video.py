@@ -45,7 +45,8 @@ CAMERA = dict(width=848, height=478, hfov_deg=120.0, height_cm=6.0, pitch_deg=1.
 # so dashes are linked only 1.5-7 cm apart and with at most 40 deg turn; the camera is
 # so low that dashes beyond ~40 cm are too blurred to separate.
 CONTROLLER = dict(far_cm=40.0, link_cm=(1.5, 7.0), link_max_turn_deg=40.0, start_max_cm=25.0,
-                  lookahead_cm=22.0, dash_len_cm=(0.8, 8.0), dash_area_cm2=(0.3, 10.0))
+                  lookahead_cm=22.0, dash_len_cm=(0.8, 8.0), dash_area_cm2=(0.3, 10.0),
+                  lane_width_cm=15.0)
 # ---------------------------------------------------------------------------------------
 
 

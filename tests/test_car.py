@@ -93,3 +93,92 @@ def test_link_video_drive_and_watchdog():
     finally:
         link.close()
         fake.close()
+
+
+def test_autopilot_drives_by_the_lane_and_stays_under_the_limit():
+    import cv2
+    import numpy as np
+    from run_car import Autopilot, demo_lane_follower
+    from sim import RCSim
+    sim = RCSim("default", fps=P.VIDEO_FPS)
+    pilot = Autopilot(demo_lane_follower)
+    frame = sim.reset()
+    for number in range(10 * P.VIDEO_FPS):
+        big = cv2.resize(frame, (640, 480))             # what the fake car sends
+        wheel, speed = pilot.update(big, number, auto=True, limit=20, manual=(0, 99))
+        assert speed <= 20
+        frame, info = sim.step(wheel, speed)
+    assert info["off_track_events"] == 0 and info["progress"] > 0.25
+    assert pilot.state == "FOLLOW" and pilot.ctl.limits["left"] is not None
+
+    # Manual: the manual command passes through; the same frame is not processed twice.
+    assert pilot.update(big, number, auto=False, limit=20, manual=(30, -50)) == (30, -50)
+    assert pilot.update(None, number + 1, auto=False, limit=20, manual=(40, 10)) == (40, 10)
+
+
+def _realistic_sim():
+    """A simulated car like the real one (races of 2026-12-16): low camera, pink mat,
+    18 cm lane, dashes every 6 cm, 0.25 s delay, ~45 cm/s at 30 %."""
+    import json
+    from sim import CarParams, RCSim, Track
+    from sim.camera import CameraParams
+    from sim.track import TRACKS_DIR
+    cfg = json.load(open(TRACKS_DIR / "default.json"))
+    track = Track({**cfg, "lane_width_cm": 18, "mat_color": [180, 120, 230], "guide_dash_cm": [3, 3]})
+    camera = CameraParams(width=640, height=360, hfov_deg=120, height_cm=6, pitch_deg=-1.5,
+                          forward_cm=6, blur=3, noise_std=3)
+    return RCSim(track, car=CarParams(max_speed_cms=200, latency_s=0.25), camera=camera, fps=P.VIDEO_FPS)
+
+
+@pytest.mark.parametrize("shift_cm, yaw_deg", [(0, 0), (5, 30), (-5, -30)])
+def test_real_car_settings_stay_on_track(shift_cm, yaw_deg):
+    """The live settings, 1 deg off in tilt, at 30 % (faster than the default 20 %)."""
+    import math
+    from run_car import CURVE_SPEED, real_lane_follower
+    s = _realistic_sim()
+    t = s.track
+    x, y = t.center[0] + shift_cm * t.right[0]
+    frame = s.reset((x, y, math.atan2(t.tangent[0][1], t.tangent[0][0]) + math.radians(yaw_deg)))
+    s.camera.p.pitch_deg = -0.5                         # the real tilt is only known to ~1 deg
+    ctl = real_lane_follower(640, 360, P.VIDEO_FPS)
+    ctl.max_speed, ctl.min_speed = 30, 30 * CURVE_SPEED
+    for _ in range(20 * P.VIDEO_FPS):
+        wheel, speed = ctl(frame)
+        frame, info = s.step(wheel, speed)
+    assert info["off_track_events"] == 0 and info["laps"] >= 1
+
+
+def test_real_car_settings_wheel_rate_and_stop_when_lost():
+    import numpy as np
+    from run_car import real_lane_follower
+    s = _realistic_sim()
+    ctl = real_lane_follower(640, 360, P.VIDEO_FPS)
+    ctl.max_speed = ctl.min_speed = 20
+    frame = s.reset()
+    wheels = []
+    for _ in range(2 * P.VIDEO_FPS):
+        wheel, speed = ctl(frame)
+        wheels.append(wheel)
+        frame, _ = s.step(wheel, speed)
+    assert max(np.abs(np.diff(wheels))) <= 300 / P.VIDEO_FPS + 1e-6     # at most 300 %/s
+    assert speed > 0 and ctl.state == "FOLLOW"
+
+    blank = np.full_like(frame, 128)                    # the line is gone (off the mat)
+    for _ in range(P.VIDEO_FPS):
+        wheel, speed = ctl(blank)
+    assert speed == 0 and ctl.state == "LOST - STOPPED"  # stops: no blind search, no U-turn
+    assert ctl.uturn is None and not ctl.memory
+
+
+def test_lone_dark_blob_is_not_followed():
+    import numpy as np
+    from run_car import real_lane_follower
+    s = _realistic_sim()
+    frame = s.reset()
+    ctl = real_lane_follower(640, 360, P.VIDEO_FPS)
+    assert ctl.detect(frame) and len(ctl.path) >= 2     # the real dashed line: followed
+    one = ctl.dashes[:1]
+    ctl.find_dashes = lambda f: one                     # only one dash-like blob in view
+    ctl.path = None
+    assert not ctl.detect(frame)
+

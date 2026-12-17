@@ -208,7 +208,7 @@ For every frame it finds the black dashed middle line, draws the computed lane c
 
 ### 4.7 Drive the real car and see its camera
 
-[run_car.py](run_car.py) finds the real car (WLtoys 1:64 FPV, Wi-Fi name `WL_FPV_CAR_...`), shows its live camera and lets you drive it with the keyboard.
+[run_car.py](run_car.py) finds the real car (WLtoys 1:64 FPV, Wi-Fi name `WL_FPV_CAR_...`), shows its live camera and lets you drive it with the keyboard, or lets the lane follower drive it (`TAB`).
 
 1. **While you still have internet**, install the libraries: `pip install -r requirements.txt`.
 2. Turn the car on. Close the phone app (only one device should control the car).
@@ -220,14 +220,43 @@ You can also start the program first and connect the Wi-Fi later. To practise wi
 
 | Key | Action |
 |-----|--------|
+| `TAB` | Autonomous on/off: the lane follower drives at the speed limit. Any arrow key takes back control. |
 | `↑` / `↓` | Raise / lower the speed. The speed is kept. `↓` stops at 0; release and press it again for reverse. |
 | `←` / `→` | Steer. The wheel springs back to center. |
-| `1` … `9`, `0` | Speed limit 10 % … 90 %, 100 % (starts at 30 %) |
+| `1` … `9`, `0` | Speed limit 10 % … 90 %, 100 % (starts at 20 %). Also the autonomous speed. If the car does not move at 20 %, press `3`. |
 | `,` / `.` | Steering trim, if the car does not drive straight |
 | `SPACE` | Emergency stop on/off. The speed goes back to 0. |
 | `ESC` | Quit (stops the car) |
 
-The car is also told to stop, and the speed goes back to 0, when the window loses focus, the video is lost or the program stops responding.
+The car is also told to stop, and the speed goes back to 0, when the window loses focus, the video is lost or the program stops responding. Autonomous mode turns off then too.
+
+**Lane follower on the live stream.** On every camera frame (manual or autonomous) the lane follower looks for:
+- the **dashed middle line**, drawn in **yellow**: the line it follows;
+- the **left limit** (blue) and the **right limit** (red): the solid lines. Each is placed left or right by its distance from the dashed line, about half a lane, measured at right angles to the line. The lane width is learned while driving.
+
+It follows the dashed line only when at least 2 dashes are linked (a lone dark blob is often noise), and the wheel turns at most 300 %/s. If the dashes disappear for a moment (blur, glare, a worn dash), it keeps the car half a lane in from the limits (`FOLLOW LIMITS`, up to 1.5 s). If the line is lost for more than 0.3 s it **stops** (`LOST - STOPPED`) and continues by itself when the line is seen again. It does not search on the real car: searching relies on dead reckoning from the commands, which is wrong for the real car. In curves it slows to 80 % of the speed limit.
+
+The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top of [run_car.py](run_car.py)) were measured on the races of 2026-12-16 (pink mat): camera tilt -1.5°, dashes every 4–8 cm, lane ~18 cm.
+
+**Why the race of 2026-12-16 20:06 left the track**, and what was changed:
+
+| Problem (from its video and commands) | Fix |
+|---|---|
+| Dashes on the pink mat are 4–8 cm apart, but were linked only up to 7 cm, so the "line" was often one dark blob (sometimes noise): the target jumped from frame to frame. | Link up to 12 cm; follow only 2+ linked dashes. Line found with 2+ dashes in 74 % of the frames instead of 49 %. |
+| The derivative term amplified that noise: the wheel jumped up to 100 % in one frame (median jump 12 %). | Wheel limited to 300 %/s. Replaying the race: largest jump 12 %, never at full lock (before: 8 frames). |
+| Phantom U-turns at full lock (`TURNING AROUND`), from a memory of the line built by dead reckoning, which is wrong for the real car. | No memory, no search on the real car: it stops when the line is lost. |
+| Camera tilt calibrated on the recorded videos (+1.6°); the live camera points higher. | Tilt -1.5°, measured from the races (lane limits parallel). |
+| 30 % was ~30–45 cm/s (up to 60): too fast for the low camera and the video delay; it crossed the mat in 2 s. | Starts at 20 %, 80 % of that in curves. |
+
+**Races are saved.** Every race, from `TAB` until autonomous mode ends (`TAB`, an arrow key, `SPACE`, lost video or `ESC`), is saved to `races/<date_time>/`:
+
+| File | Content |
+|------|---------|
+| `original.mp4` | the camera video |
+| `overlay.mp4` | the same with the lane lines and the Wheel % / Speed % sent |
+| `commands.csv` | `time, frame, wheel, speed`, one row per camera frame |
+
+`--demo` races are not saved (it is not the real car). `races/` is not uploaded to git (videos are large); copy the races you want to keep or hand in.
 
 | Problem | Fix |
 |---------|-----|

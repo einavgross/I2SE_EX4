@@ -1,19 +1,33 @@
-"""Watch the real car's camera and drive it by hand.
+"""Watch the real car's camera and drive it: by hand, or autonomously along the lane.
 
     python run_car.py           # start any time; it finds the car once the Wi-Fi is connected
     python run_car.py --demo    # no car needed: drive a pretend car (the simulator)
     python run_car.py --check   # only test the connection and camera; never moves the car
 
+The lane follower (controller/lane_follower.py) runs on every camera frame. It draws
+the dashed middle line it follows (yellow) and the left (blue) and right (red) limits.
+
+Every race (autonomous mode on, until it ends) is saved to races/<date_time>/:
+    original.mp4   the camera video
+    overlay.mp4    the same with the lane lines and the Wheel % / Speed % sent
+    commands.csv   time, frame, wheel, speed - one row per camera frame
+(not in --demo, which is not the real car)
+
 Controls (the car keeps its speed when the keys are released):
+  TAB            autonomous on/off: follow the dashed middle line at the speed limit.
+                 Any arrow key takes back control.
   UP / DOWN      raise / lower the speed. DOWN stops at 0; press it again for reverse
   LEFT / RIGHT   steer (springs back to center)
-  1 .. 9, 0      speed limit 10 % .. 90 %, 100 % (starts at 30 %)
+  1 .. 9, 0      speed limit 10 % .. 90 %, 100 % (starts at 20 %), also the autonomous speed
   , / .          steering trim left / right, if the car does not drive straight
   SPACE          emergency stop on/off (the speed goes back to 0)
   ESC            quit (stops the car)
 """
 import argparse
+import csv
+import queue
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -22,11 +36,149 @@ import cv2
 
 from car import CarLink, protocol
 from car.link import COMMAND_TIMEOUT
-from run_sim import ManualDriver, draw_bar, to_surface
+from controller import LaneFollower, draw_controls
+from run_sim import ManualDriver, draw_bar, open_video_writer, to_surface
+from run_video import CAMERA, CONTROLLER
+from sim.camera import CameraParams
 
 UI_FPS = 50
 SPEED_RATE = 40.0       # speed %/s while UP/DOWN is held
 BAR_H = 84              # height of the panel below the video
+
+# ---------------------------------------------------------------------------------------
+# The live camera and the pink track (measured on the races of 2026-12-16, races/):
+#  - tilt: the live picture sits higher than in the recorded videos (horizon at 51 % of the
+#    height, not 48.5 %); -1.5 deg makes the two lane limits parallel on straight track.
+#  - dashes repeat every 4-8 cm (median 5.5): link them up to 12 cm apart, and follow only
+#    2+ linked dashes (a lone dark blob was often noise and swung the wheel).
+#  - the lane is ~18 cm wide; the dashes are seen from ~20 to 50 cm ahead.
+#  - no memory / searching: it relies on dead reckoning from the commands, which is wrong
+#    for the real car (it caused phantom U-turns at full lock). Line lost -> stop.
+#  - the wheel turns at most 300 %/s, so one bad frame cannot swing it lock to lock.
+LIVE_CAMERA = dict(CAMERA, pitch_deg=-1.5)
+LIVE_CONTROLLER = dict(CONTROLLER, far_cm=50.0, start_max_cm=35.0, link_cm=(1.5, 12.0), min_dashes=2,
+                       lane_width_cm=18.0, wheel_rate=300.0, search=False)
+CURVE_SPEED = 0.8       # autonomous: speed in sharp curves, as a part of the speed limit
+# ---------------------------------------------------------------------------------------
+RACES_DIR = Path(__file__).resolve().parent / "races"
+
+
+class RaceRecorder:
+    """Saves one race: original video, overlay video and commands. The files are written
+    by a background thread, so the car's control loop never waits for the disk."""
+
+    def __init__(self, root, fps, size):
+        name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        self.dir = Path(root) / name
+        n = 2
+        while self.dir.exists():                        # two races in the same second
+            self.dir, n = Path(root) / f"{name}_{n}", n + 1
+        self.dir.mkdir(parents=True)
+        self.fps, self.size, self.frames = fps, size, 0
+        self._queue = queue.Queue()
+        self._thread = threading.Thread(target=self._write, daemon=True)
+        self._thread.start()
+
+    def add(self, t, frame, overlay, wheel, speed):
+        if (frame.shape[1], frame.shape[0]) != self.size:  # the camera changed size mid-race
+            frame, overlay = cv2.resize(frame, self.size), cv2.resize(overlay, self.size)
+        self._queue.put((t, self.frames, frame, overlay, wheel, speed))
+        self.frames += 1
+
+    def _write(self):
+        # Opening the video writers can take a second: here, not in the control loop.
+        original = open_video_writer(self.dir / "original.mp4", self.fps, self.size)
+        overlay_video = open_video_writer(self.dir / "overlay.mp4", self.fps, self.size)
+        with open(self.dir / "commands.csv", "w", newline="") as f:
+            log = csv.writer(f)
+            log.writerow(["time", "frame", "wheel", "speed"])
+            while (item := self._queue.get()) is not None:
+                t, idx, frame, overlay, wheel, speed = item
+                original.write(frame)
+                overlay_video.write(overlay)
+                log.writerow([f"{t:.3f}", idx, f"{wheel:.1f}", f"{speed:.1f}"])
+        original.release()
+        overlay_video.release()
+
+    def close(self):
+        """Finish writing (the frames still queued too)."""
+        self._queue.put(None)
+        self._thread.join()
+        print(f"Race saved: {self.dir} ({self.frames} frames)")
+
+
+def real_lane_follower(width, height, fps):
+    """Real car: the live camera and the track, as measured above."""
+    camera = CameraParams(**{**LIVE_CAMERA, "width": width, "height": height})
+    return LaneFollower(camera, fps=fps, **LIVE_CONTROLLER)
+
+
+def demo_lane_follower(width, height, fps):
+    """Pretend car: the simulator's camera, sent at a larger size."""
+    return LaneFollower(CameraParams(width=width, height=height), fps=fps)
+
+
+class Autopilot:
+    """Runs the lane follower once per new camera frame."""
+
+    def __init__(self, make_follower, races_dir=None):
+        self.make, self.races_dir = make_follower, races_dir
+        self.ctl, self.size, self.number, self.time = None, None, None, None
+        self.wheel, self.speed = 50.0, 0.0
+        self.race, self.race_start = None, None     # recording of the current race
+
+    def update(self, frame, number, auto, limit, manual):
+        """New frame: look for the lane. Returns the command for the car: the follower's
+        (auto) or the manual one, which the follower is told about (dead reckoning).
+        Autonomous frames are recorded as a race; the race ends when auto goes off."""
+        if not auto:
+            self.end_race()
+        if frame is None:
+            return (self.wheel, self.speed) if auto else manual
+        if number != self.number:
+            now = time.monotonic()
+            size = frame.shape[1], frame.shape[0]
+            if size != self.size:
+                self.ctl, self.size = self.make(*size, protocol.VIDEO_FPS), size
+            elif self.time is not None:                 # the real time between frames
+                self.ctl.dt = min(max(now - self.time, 0.01), 0.2)
+            self.number, self.time = number, now
+            ctl = self.ctl
+            ctl.max_speed, ctl.min_speed = limit, CURVE_SPEED * limit
+            if auto:
+                self.wheel, speed = ctl(frame)
+                self.speed = min(speed, limit)          # searching too: never above the limit
+                self._record(frame, now)
+            else:
+                ctl.see(frame)
+                ctl.commanded(manual[0], max(0.0, manual[1]))
+        return (self.wheel, self.speed) if auto else manual
+
+    def _record(self, frame, now):
+        if self.races_dir is None:
+            return
+        if self.race is None:
+            self.race = RaceRecorder(self.races_dir, protocol.VIDEO_FPS, self.size)
+            self.race_start = now
+        overlay = self.ctl.annotate(frame.copy(), draw_text=False)
+        draw_controls(overlay, self.wheel, self.speed)
+        self.race.add(now - self.race_start, frame, overlay, self.wheel, self.speed)
+
+    def end_race(self):
+        if self.race:
+            self.race.close()
+            self.race = None
+
+    def start(self):
+        self.end_race()                 # a new TAB is a new race
+        if self.ctl:
+            self.ctl.resume()           # keeps the memory of where the line was
+            self.ctl.wheel = 50.0       # the wheel rate limit starts from straight
+        self.wheel, self.speed = 50.0, 0.0
+
+    @property
+    def state(self):
+        return self.ctl.state if self.ctl else "waiting for video"
 
 
 class Throttle:
@@ -52,7 +204,7 @@ class Throttle:
         self.speed = 0.0
 
 
-def run_window(link, limit):
+def run_window(link, limit, make_follower=real_lane_follower, races_dir=RACES_DIR):
     import pygame as pg
 
     pg.init()
@@ -62,7 +214,15 @@ def run_window(link, limit):
     clock = pg.time.Clock()
     steering = ManualDriver()           # only its self-centering wheel is used
     throttle = Throttle()
-    trim, estop, had_video = 0, False, False
+    pilot = Autopilot(make_follower, races_dir)
+    try:
+        _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, throttle)
+    finally:
+        pilot.end_race()                # quitting mid-race still saves it
+
+
+def _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, throttle):
+    trim, estop, had_video, auto = 0, False, False, False
     view, view_key = None, None
 
     while True:
@@ -76,6 +236,12 @@ def run_window(link, limit):
                 return
             if ev.key == pg.K_SPACE:
                 estop = not estop
+            elif ev.key == pg.K_TAB:
+                auto = not auto
+                if auto:
+                    pilot.start()
+                else:                                   # manual takes over at the current command
+                    steering.wheel, throttle.speed = pilot.wheel, pilot.speed
             elif pg.K_0 <= ev.key <= pg.K_9:
                 limit = 10 * (ev.key - pg.K_0) or 100
             elif ev.scancode == pg.KSCAN_COMMA:     # scancode: works in any keyboard language
@@ -84,30 +250,40 @@ def run_window(link, limit):
                 trim = min(60, trim + 2)
 
         keys = pg.key.get_pressed()
+        arrows = keys[pg.K_LEFT] or keys[pg.K_RIGHT] or keys[pg.K_UP] or keys[pg.K_DOWN]
+        if auto and arrows:                             # take back control
+            auto = False
+            steering.wheel, throttle.speed = pilot.wheel, pilot.speed
         active = pg.key.get_focused() and not estop     # window not in front -> car stops
         wheel, _ = steering.update(active and keys[pg.K_LEFT], active and keys[pg.K_RIGHT], 0, 0, dt)
         # The speed is kept, so drop it to 0 when nobody is in control: e-stop, another window in
         # front, picture just lost, or this window was frozen (the link has already stopped the car).
+        # Autonomous mode ends too: it must not drive on blind or unwatched.
         has_video = link.has_video
         if not active or (had_video and not has_video) or dt > COMMAND_TIMEOUT:
             throttle.stop()
+            auto = False
             speed = 0.0
         else:
             speed = throttle.update(keys[pg.K_UP], keys[pg.K_DOWN], limit, dt)
         had_video = has_video
+        frame, number = link.latest()
+        wheel, speed = pilot.update(frame if has_video else None, number, auto, limit, (wheel, speed))
         link.drive(wheel, speed, trim)
 
         # ---- draw
         W, H = screen.get_size()
         area_h = max(H - BAR_H, 1)
-        frame, number = link.latest()
         screen.fill((22, 22, 26))
         if frame is not None:
             if view_key != (number, W, H):              # convert each camera frame only once
                 h, w = frame.shape[:2]
                 k = min(W / w, area_h / h)
                 size = max(int(w * k), 1), max(int(h * k), 1)
-                view, view_key = to_surface(pg, cv2.resize(frame, size)), (number, W, H)
+                small = cv2.resize(frame, size)
+                if pilot.ctl and pilot.number == number:    # lane lines found in this frame
+                    pilot.ctl.annotate(small, draw_text=False)
+                view, view_key = to_surface(pg, small), (number, W, H)
             screen.blit(view, ((W - view.get_width()) // 2, (area_h - view.get_height()) // 2))
 
         message = None
@@ -127,9 +303,14 @@ def run_window(link, limit):
         draw_bar(pg, screen, font, (24 + bar_w, y, bar_w, 22), "Reverse" if speed < 0 else "Speed", abs(speed))
         color = (90, 210, 120) if link.has_video else (255, 200, 80)
         screen.blit(font.render(link.status(), True, color), (12, y + 28))
-        info = font.render(f"limit {limit}%  trim {trim:+d}", True, (235, 235, 235))
+        mode = f"AUTONOMOUS - {pilot.state}" if auto else "MANUAL"
+        if pilot.race:
+            mode = f"REC  {mode}"
+        info = font.render(f"{mode}   limit {limit}%  trim {trim:+d}", True,
+                           (255, 220, 60) if auto else (235, 235, 235))
         screen.blit(info, (W - 12 - info.get_width(), y + 28))
-        screen.blit(font.render("UP/DOWN speed (kept)   LEFT/RIGHT steer   1-9,0 limit   , . trim   SPACE e-stop   ESC quit",
+        screen.blit(font.render("TAB autonomous  UP/DOWN speed  LEFT/RIGHT steer  1-9,0 limit  "
+                                ", . trim  SPACE stop  ESC quit",
                                 True, (170, 170, 180)), (12, y + 50))
         pg.display.flip()
 
@@ -166,7 +347,7 @@ def main():
     ap.add_argument("--demo", action="store_true", help="drive a pretend car, no hardware needed")
     ap.add_argument("--check", action="store_true", help="test connection and camera, without moving the car")
     ap.add_argument("--ip", default=protocol.CAR_IP, help="the car's address (default %(default)s)")
-    ap.add_argument("--limit", type=int, default=30, help="starting speed limit %% (default 30)")
+    ap.add_argument("--limit", type=int, default=20, help="starting speed limit %% (default 20)")
     args = ap.parse_args()
     if not 0 < args.limit <= 100:
         ap.error("--limit must be between 1 and 100")
@@ -180,7 +361,11 @@ def main():
         link = CarLink(args.ip)
     link.start()
     try:
-        return run_check(link) if args.check else run_window(link, args.limit)
+        if args.check:
+            return run_check(link)
+        if args.demo:
+            return run_window(link, args.limit, demo_lane_follower, races_dir=None)
+        return run_window(link, args.limit)
     finally:
         link.close()
         if fake:

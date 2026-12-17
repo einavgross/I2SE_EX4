@@ -19,6 +19,14 @@ Pipeline (each frame):
   6. PD control: Wheel from the angle to the target (and its rate of change);
      Speed drops when the target angle or the turn ahead is large. No reverse.
 
+Left and right limits (the solid lines): long thin dark blobs. Each is placed left or
+right by its sideways distance from the dashed line (or, while the dashes are missing,
+from last frame's lane center), and it must be about half a lane away. The lane width is
+learned while both a limit and the dashes are seen. If the dashes disappear for a moment
+(blur, glare, a worn dash) the lane center is taken half a lane in from the limits
+(state FOLLOW LIMITS). Only for `limit_hold_s`: from off the track a lone line cannot be
+told left from right, so after that the search below takes over.
+
 Searching when the dashed line is lost (e.g. driven off the track by hand, then TAB).
 The car does not know the map, so it only uses what a real car knows - its camera and
 the commands it sent:
@@ -33,6 +41,13 @@ the commands it sent:
      then drive straight a little, and circle again.
   As soon as dashes are visible again it follows them. After `search_timeout_s` without
   success it stops (Speed 0) for safety.
+  search=False (the real car, where dead reckoning from the commands is not reliable): no
+  memory, no turning around, no searching. After `hold_s` without the line it stops.
+
+Noisy video (the real car): `min_dashes` ignores a "line" of fewer dashes (a lone dark
+blob is often not a dash) and `wheel_rate` limits how fast the wheel may turn (%/s), so
+one bad frame cannot swing it from lock to lock. Both are off by default (the
+simulator's clean video).
 """
 import math
 from collections import deque
@@ -45,6 +60,8 @@ from sim.camera import CameraParams, FPVCamera
 from sim.car import CarParams
 
 YELLOW = (0, 255, 255)  # BGR
+LEFT_COLOR = (255, 120, 40)    # BGR (blue) - left limit
+RIGHT_COLOR = (60, 60, 255)    # BGR (red) - right limit
 ORANGE = (0, 140, 255)  # BGR - search target
 
 
@@ -58,12 +75,14 @@ class LaneFollower:
                  # chaining
                  start_max_cm=30.0, link_cm=(2.0, 16.0), link_max_turn_deg=55.0,
                  # control
-                 lookahead_cm=28.0, kp=1.1, kd=0.06,
+                 lookahead_cm=28.0, kp=1.1, kd=0.06, min_dashes=1, wheel_rate=math.inf,
                  max_speed=30.0, min_speed=30.0, slow_angle_deg=30.0, slow_turn_deg=90.0,
                  # search when the line is lost
                  car=None, hold_s=0.3, search_speed=25.0, search_kp=1.5, reach_cm=6.0,
                  edge_min_len_cm=8.0, scan_straight_s=1.5, search_timeout_s=30.0,
-                 search=True):
+                 search=True,
+                 # left / right limits (solid lines)
+                 lane_width_cm=22.0, limit_hold_s=1.5):
         cam = replace(camera or CameraParams(), noise_std=0, blur=0)
         self.car = car or CarParams()        # nominal car model, for dead reckoning only
         self.hold_s, self.search_speed, self.search_kp = hold_s, search_speed, search_kp
@@ -80,8 +99,10 @@ class LaneFollower:
         self.dash_len, self.dash_w, self.dash_area = dash_len_cm, dash_max_width_cm, dash_area_cm2
         self.start_max, self.link, self.link_turn = start_max_cm, link_cm, link_max_turn_deg
         self.lookahead, self.kp, self.kd = lookahead_cm, kp, kd
+        self.min_dashes, self.wheel_rate = min_dashes, wheel_rate
         self.max_speed, self.min_speed = max_speed, min_speed
         self.slow_angle, self.slow_turn = slow_angle_deg, slow_turn_deg
+        self.lane_width0, self.limit_hold = lane_width_cm, limit_hold_s
 
         # Bird's-eye pixel (col, row) -> ground (fwd, right). Row 0 = far, col 0 = left.
         s = self.s
@@ -110,6 +131,9 @@ class LaneFollower:
         self._line_dir = np.array([1.0, 0.0])
         self.partial = False
         self.uturn = None           # direction to face after a U-turn (odometry frame)
+        self.limits = {"left": None, "right": None}   # (fwd, right) cm, near -> far
+        self.lane_width = self.lane_width0            # learned from the limits
+        self.since_dashes = math.inf                  # s since the dashed line was seen
         self.resume()
 
     def resume(self):
@@ -225,9 +249,91 @@ class LaneFollower:
         return np.array(path)
 
     def detect(self, frame):
+        last = self.path
         self.dashes = self.find_dashes(frame)
         self.path = self.chain(self.dashes)
+        if self.path is not None and len(self.path) < self.min_dashes:
+            self.path = None                            # too short to be sure it is the line
+        self.find_limits(self.path if self.path is not None else last)
         return self.path is not None
+
+    @staticmethod
+    def _resample(line, step_cm=1.0):
+        """Points every step_cm along a polyline, and the unit direction there."""
+        seg = np.hypot(*np.diff(line, axis=0).T)
+        s = np.concatenate([[0], np.cumsum(seg)])
+        if s[-1] < 1e-6:
+            return line[:1], np.array([[1.0, 0.0]])
+        t = np.arange(0, s[-1] + step_cm / 2, step_cm)
+        pts = np.column_stack([np.interp(t, s, line[:, 0]), np.interp(t, s, line[:, 1])])
+        d = np.gradient(pts, axis=0) if len(pts) > 1 else np.diff(line[:2], axis=0)
+        return pts, d / np.maximum(np.hypot(*d.T), 1e-9)[:, None]
+
+    def _side_distance(self, pts, line):
+        """Distance of points from a polyline, at right angles to it (+ = right of it).
+        Also True where the closest point is not an end (the point is alongside the line)."""
+        c, u = self._resample(line)
+        k = np.argmin((pts[:, None, 0] - c[None, :, 0]) ** 2 + (pts[:, None, 1] - c[None, :, 1]) ** 2, axis=1)
+        d = pts - c[k]
+        return u[k, 0] * d[:, 1] - u[k, 1] * d[:, 0], (k > 0) & (k < len(c) - 1)
+
+    def _shift(self, line, cm):
+        """The polyline moved cm to its right (negative = left), at right angles to it."""
+        c, u = self._resample(line)
+        return c + cm * np.column_stack([-u[:, 1], u[:, 0]])
+
+    def find_limits(self, center):
+        """Left / right solid lines, placed by their side of `center` (a lane center line)."""
+        self.limits = {"left": None, "right": None}
+        if center is None or self._edge_ids is None or not len(self._edge_ids):
+            return
+        rows, cols = np.nonzero(self._labels)
+        ids = self._labels[rows, cols]
+        keep = np.isin(ids, self._edge_ids)
+        pts, ids = self._bev_to_ground(cols[keep], rows[keep]), ids[keep]
+        if len(pts) > 3000:                             # enough to measure, and fast
+            pick = np.linspace(0, len(pts) - 1, 3000).astype(int)
+            pts, ids = pts[pick], ids[pick]
+        off, alongside = self._side_distance(pts, center)
+        half = self.lane_width / 2
+        best = {}
+        for i in self._edge_ids:
+            mine = ids == i
+            o = float(np.median(off[mine]))
+            side = "right" if o > 0 else "left"
+            miss = abs(abs(o) - half)
+            if miss < 0.5 * half and miss < best.get(side, (math.inf,))[0]:
+                beside = mine & alongside
+                o_beside = float(np.median(off[beside])) if beside.sum() >= 5 else None
+                best[side] = (miss, i, o_beside)
+        for side, (_, i, o) in best.items():
+            # The line's course: its pixels' median position along the center line, every 2 cm.
+            p = pts[ids == i]
+            c, _ = self._resample(center)
+            k = np.argmin((p[:, None, 0] - c[None, :, 0]) ** 2 + (p[:, None, 1] - c[None, :, 1]) ** 2, axis=1)
+            bins = k // 2
+            self.limits[side] = np.array([np.median(p[bins == b], axis=0) for b in np.unique(bins)])
+            if self.path is not None and o is not None:     # dashes alongside: learn the width
+                self.lane_width = float(np.clip(0.9 * self.lane_width + 0.1 * 2 * abs(o),
+                                                0.6 * self.lane_width0, 1.5 * self.lane_width0))
+
+    def center_from_limits(self):
+        """Lane center half a lane in from the limits (their mean where both are seen)."""
+        half = self.lane_width / 2
+        left, right = self.limits["left"], self.limits["right"]
+        lines = []
+        if left is not None and len(left) > 1:
+            lines.append(self._shift(left, half))
+        if right is not None and len(right) > 1:
+            lines.append(self._shift(right, -half))
+        if not lines:
+            return None
+        if len(lines) == 2:                             # both: the middle of the two estimates
+            a, b = lines
+            k = np.argmin(np.hypot(a[:, None, 0] - b[None, :, 0], a[:, None, 1] - b[None, :, 1]), axis=1)
+            lines = [(a + b[k]) / 2]
+        center = lines[0]
+        return center[np.argsort(np.hypot(center[:, 0], center[:, 1]))]   # near -> far
 
     # ------------------------------------------------- dead reckoning + memory
     def _dead_reckon(self):
@@ -258,8 +364,12 @@ class LaneFollower:
     def _observe(self, frame):
         """Dead-reckon and look for the dashed line. Returns (found, wrong_way, turned)."""
         turned = self._dead_reckon()
+        self.since_dashes += self.dt
         if not self.detect(frame):
+            if self.since_dashes > self.limit_hold:     # too long: limits no longer trusted
+                self.limits = {"left": None, "right": None}
             return False, False, turned
+        self.since_dashes = 0.0
         # Trust a sighting only when it is clearly the dashed line, close to the car's
         # heading line: 3+ complete dashes. Off-track glimpses must not corrupt the memory.
         sure = (len(self.path) >= 3 and not self.partial and abs(self.path[0][1]) < 10)
@@ -273,14 +383,16 @@ class LaneFollower:
             near = np.hypot(*(mem[:, :2] - pts[0]).T) < 15
             if near.any():
                 wrong = float(mem[near, 2:].mean(axis=0) @ d) < -0.3
-        if sure and not wrong:                          # remember where (and which way)
+        if sure and not wrong and self.search_enabled:  # remember where (and which way)
             self.memory.extend((x, y, d[0], d[1]) for x, y in pts)
         self._line_dir = d
         return True, wrong, turned
 
     def see(self, frame):
         """Manual mode: watch and remember the line (no control). Call commanded() too."""
-        self._observe(frame)
+        found = self._observe(frame)[0]
+        if not found:
+            self.path = self.center_from_limits()
         self.target = None
 
     # ---------------------------------------------------------------- control
@@ -289,9 +401,12 @@ class LaneFollower:
         if self.uturn is not None or (found and wrong_way):
             wheel, speed = self._turn_around(found, wrong_way)
         elif found:
-            if self.state != "FOLLOW":                  # just re-found the line
+            if not self.state.startswith("FOLLOW"):     # just re-found the line
                 self.resume()
             wheel, speed = self._follow()
+        elif (center := self.center_from_limits()) is not None:   # dashes missing for a moment
+            self.path = center
+            wheel, speed = self._follow("FOLLOW LIMITS")
         else:
             wheel, speed = self._search(turned)
         self.wheel, self.speed = wheel, speed
@@ -326,10 +441,14 @@ class LaneFollower:
 
     def _search(self, turned):
         self.lost_time += self.dt
-        if self.lost_time <= self.hold_s or not self.search_enabled:   # hold, slower
+        if self.lost_time <= self.hold_s:               # hold, slower
             self.state = "LOST"
             self.target = None
             return self.wheel, min(self.speed, self.search_speed)
+        if not self.search_enabled:                     # no search: stop (SRS FR-11)
+            self.state = "LOST - STOPPED"
+            self.target = None
+            return self.wheel, 0.0
         self.search_time += self.dt
         if self.search_time > self.search_timeout:     # give up safely (SRS FR-11)
             self.state = "SEARCH FAILED - STOPPED"
@@ -372,8 +491,8 @@ class LaneFollower:
             self.scan_turned, self.scan_straight = 0.0, 0.0
         return 50.0, self.search_speed
 
-    def _follow(self):
-        self.state = "FOLLOW"
+    def _follow(self, state="FOLLOW"):
+        self.state = state
         self.lost_time = 0.0
         # Target: the point on the dash chain `lookahead` cm from the car.
         pts = self.path
@@ -390,7 +509,9 @@ class LaneFollower:
         angle = math.degrees(math.atan2(right, max(fwd, 1e-6)))   # + = target to the right
         d_angle = 0.0 if self.prev_angle is None else (angle - self.prev_angle) / self.dt
         self.prev_angle = angle
-        self.wheel = float(np.clip(50 + self.kp * angle + self.kd * d_angle, 0, 100))
+        wheel = float(np.clip(50 + self.kp * angle + self.kd * d_angle, 0, 100))
+        step = self.wheel_rate * self.dt                # the wheel may move this much per frame
+        self.wheel = float(np.clip(wheel, self.wheel - step, self.wheel + step))
 
         # Slow down for a large target angle or a sharp turn along the dash chain.
         turn = 0.0
@@ -406,6 +527,12 @@ class LaneFollower:
     def annotate(self, img, draw_text=True):
         """Draw the followed middle line (yellow) + Wheel/Speed on img (any zoom). In place."""
         scale = img.shape[1] / self.cam_w
+        for side, color in (("left", LEFT_COLOR), ("right", RIGHT_COLOR)):
+            line = self.limits[side]
+            if line is not None and len(line) > 1:
+                pts = self._ground_to_image(line) * scale
+                cv2.polylines(img, [np.round(pts * 16).astype(np.int32)], False, color,
+                              max(2, int(2 * scale)), cv2.LINE_AA, 4)
         if self.path is not None:
             pts = self._ground_to_image(self.path) * scale
             if len(pts) > 1:
@@ -415,7 +542,7 @@ class LaneFollower:
                 cv2.circle(img, (int(p[0]), int(p[1])), max(2, int(2 * scale)), YELLOW, -1)
         if self.target is not None and self.target[0] > self.near:   # in view only
             tx, ty = self._ground_to_image([self.target])[0] * scale
-            color = YELLOW if self.state == "FOLLOW" else ORANGE
+            color = YELLOW if self.state.startswith("FOLLOW") else ORANGE
             if -1000 < tx < 10000 and -1000 < ty < 10000:
                 cv2.circle(img, (int(tx), int(ty)), max(3, int(5 * scale)), color, 2, cv2.LINE_AA)
         if self.state != "FOLLOW":

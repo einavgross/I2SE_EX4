@@ -15,6 +15,7 @@ import struct
 CAR_IP = "172.16.11.1"
 HELLO_PORT, DRIVE_PORT, VIDEO_PORT, RTSP_PORT = 23459, 23458, 1234, 554
 RTSP_PATH = "/live/ch00_1"
+VIDEO_FPS = 25                  # the camera's frame rate (both models)
 
 HELLO = bytes.fromhex("a88a210006000000010000000000")             # also sent alone when leaving
 START_VIDEO = bytes.fromhex("a88a200008000000010002000000d204")   # d204 = port 1234
