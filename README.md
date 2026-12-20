@@ -225,6 +225,9 @@ You can also start the program first and connect the Wi-Fi later. To practise wi
 | `←` / `→` | Steer. The wheel springs back to center. |
 | `1` … `9`, `0` | Speed limit 10 % … 90 %, 100 % (starts at 20 %). Also the autonomous speed. If the car does not move at 20 %, press `3`. |
 | `,` / `.` | Steering trim, if the car does not drive straight |
+| `L` | Lap: press as the car crosses the start line. Counts laps and lap times. |
+| `BACKSPACE` | Race time and laps back to 0 |
+| `R` | Show / hide the raw ROI crop in a corner (for setting the ROI) |
 | `SPACE` | Emergency stop on/off. The speed goes back to 0. |
 | `ESC` | Quit (stops the car) |
 
@@ -234,7 +237,13 @@ The car is also told to stop, and the speed goes back to 0, when the window lose
 - the **dashed middle line**, drawn in **yellow**: the line it follows;
 - the **left limit** (blue) and the **right limit** (red): the solid lines. Each is placed left or right by its distance from the dashed line, about half a lane, measured at right angles to the line. The lane width is learned while driving.
 
-It follows the dashed line only when at least 2 dashes are linked (a lone dark blob is often noise), and the wheel turns at most 300 %/s. If the dashes disappear for a moment (blur, glare, a worn dash), it keeps the car half a lane in from the limits (`FOLLOW LIMITS`, up to 1.5 s). If the line is lost for more than 0.3 s it **stops** (`LOST - STOPPED`) and continues by itself when the line is seen again. It does not search on the real car: searching relies on dead reckoning from the commands, which is wrong for the real car. In curves it slows to 80 % of the speed limit.
+It follows the dashed line only when at least 2 dashes are linked (a lone dark blob is often noise), and the wheel turns at most 300 %/s. If the dashes disappear for a moment (blur, glare, a worn dash), it keeps the car half a lane in from the limits (`FOLLOW LIMITS`, up to 1.5 s). If the line is lost for more than 0.3 s it **keeps driving and searches**, using the camera only, and goes back to following as soon as it sees the dashes:
+
+1. `SEARCH: last side`: it turns toward the side where the line was last seen, for 1.5 s. When the car overshoots a curve, the line leaves the view on that side.
+2. `SEARCH: limit lines`: it drives to a solid limit line in view. The dashed line is half a lane further on.
+3. `SEARCH: scanning`: it turns at full lock toward the last side for 2.5 s, then drives straight for 1.5 s, and repeats.
+
+It never gives up. Stop it with `SPACE` or an arrow key. It does not use a memory of the line or make U-turns, because those rely on dead reckoning from the commands, which is wrong for the real car. The camera alone cannot tell which way the race runs, so after a long search it may come back facing the wrong way. In the simulator, after a 1 s camera blackout this happened in 1 of 10 runs. In curves it slows to 80 % of the speed limit.
 
 The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top of [run_car.py](run_car.py)) were measured on the races of 2026-12-16 (pink mat): camera tilt -1.5°, dashes every 4–8 cm, lane ~18 cm.
 
@@ -244,9 +253,52 @@ The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top 
 |---|---|
 | Dashes on the pink mat are 4–8 cm apart, but were linked only up to 7 cm, so the "line" was often one dark blob (sometimes noise): the target jumped from frame to frame. | Link up to 12 cm; follow only 2+ linked dashes. Line found with 2+ dashes in 74 % of the frames instead of 49 %. |
 | The derivative term amplified that noise: the wheel jumped up to 100 % in one frame (median jump 12 %). | Wheel limited to 300 %/s. Replaying the race: largest jump 12 %, never at full lock (before: 8 frames). |
-| Phantom U-turns at full lock (`TURNING AROUND`), from a memory of the line built by dead reckoning, which is wrong for the real car. | No memory, no search on the real car: it stops when the line is lost. |
+| Phantom U-turns at full lock (`TURNING AROUND`), from a memory of the line built by dead reckoning, which is wrong for the real car. | No memory or U-turns on the real car. When the line is lost it searches with the camera only (see above). |
 | Camera tilt calibrated on the recorded videos (+1.6°); the live camera points higher. | Tilt -1.5°, measured from the races (lane limits parallel). |
 | 30 % was ~30–45 cm/s (up to 60): too fast for the low camera and the video delay; it crossed the mat in 2 s. | Starts at 20 %, 80 % of that in curves. |
+
+**It never drives across a solid line.** Every frame, the bird's-eye view of the track is scanned from the bottom row (nearest the car) up. The solid lines are caught nearest first, and the nearest one on each side is a wall. Each wall is shown in blue (left) or red (right).
+
+A line's side is decided by which side of it the car is on, not by where it appears in the picture. In a curve the outer limit runs across in front of the car, and it is still the outer wall.
+
+- **Guard.** Before any command is sent (following, holding or searching), the arc the car would drive with that Wheel is checked against the walls for 25 cm ahead, keeping 1.5 cm from them. If the arc touches a wall, the nearest Wheel whose arc stays clear is sent instead, and the status shows `GUARD`. The arc it drives instead is drawn in orange. Walls are extended toward the car through the first ~12 cm, which the camera cannot see.
+- **`FOLLOW WALL`.** When there are no dashes but a wall is in view, the car drives half a lane in from the wall, on its own side. It no longer drives toward the line.
+
+In the simulator with no dashed line at all, the old search crossed the limits 14–18 times in 30 s and made no progress. The new code drove about 2.8 laps with no crossing. In normal driving the guard steps in on fewer than 1 % of frames.
+
+What it cannot do:
+- It cannot see a line it is blind to: after a full 1 s camera blackout the car can still leave the lane.
+- It cannot undo a start where the car is already too close to a line and aimed at it: 3 cm from the line at 60°, the car's 10 cm turning radius and the 0.25 s delay make crossing unavoidable.
+
+**Clutter beyond the limit lines is ignored.** In the races of 2026-12-20, chair wheels, shoes, boxes, floor marks and the other loops of the track (with their own dashed lines) sometimes drew the car off its lane. Three filters stop this:
+
+| Filter | What it does |
+|---|---|
+| Mat | Dashes count only on the pink mat, and solid lines only next to it. The mat's hue is 155–175 with saturation ≥ 80 on every race day, while the floor and furniture have almost no colour. With no mat in view, nothing is followed. |
+| Never across a line | The first dash must be visible from the car without looking across a solid line, and no link between two dashes may cross one. A straight line of sight is not used, because it would also drop the lane's own dashes around a curve. |
+| Shorter window in turns | The more the wheel is turned, the closer the dashes must be: 50 cm going straight, 32 cm at full lock. In a turn the camera looks past the outer limit. The shortened window is drawn as a grey arc. |
+
+Replaying four races, the followed dashed line was off the mat in 16, 41, 60 and 5 frames with the old code, and in 3, 0, 0 and 0 frames with the new code. On a simulated track with clutter, decoy dashed lines beyond both limits and gaps in the real dashed line, the car aimed at a decoy in 62 % of its following frames without the filters, and in 12 % with them.
+
+A car put down outside the lane now stays outside it, still moving, and never crosses the limit line. Take over with the arrow keys to bring it back into the lane.
+
+**Region of interest (ROI).** The algorithm reads only the lower part of each frame, where the track is: by default rows 55–100 % of the height and the full width. Desks, people and chairs above the track are never looked at. The window and the race videos still show the whole frame, with the ROI drawn as a thin grey box labelled `ROI`. The lane lines are mapped onto the full frame, so they stay aligned.
+
+| Setting | Command line | Environment variable |
+|---|---|---|
+| Rows (fractions of the height) | `--roi-y 0.6,1.0` | `CAR_ROI_Y=0.6,1.0` |
+| Columns (fractions of the width) | `--roi-x 0.05,0.95` | `CAR_ROI_X=0.05,0.95` |
+| Raw ROI crop in a corner of the view | `--debug-roi` (or the `R` key) | `CAR_DEBUG_ROI=1` |
+
+The ground the follower reads already ends 50 cm ahead, at about 58 % of the height, so an ROI top up to about 0.58 changes nothing in the driving. A lower top (a larger number) also hides the far track. When the top of the ROI is nearer than the look-ahead point (22 cm), the look-ahead is pulled in to 85 % of that distance and a note is printed. A dash cut by the edge of the ROI is not taken for a whole dash. The checks are in `tests/test_roi.py`.
+
+**Race time and laps.** The top right of the window shows:
+
+- the race time;
+- the number of laps and the time of the lap being driven;
+- the last and best lap times.
+
+The clock starts with `TAB`, or, when driving by hand, when the car first moves. It stops when the race ends. Each new `TAB` race starts again from 0. The real car has no map, so it cannot tell where a lap ends. Press `L` each time it crosses your start line. The same counter is drawn in `overlay.mp4`, and the laps are saved in `laps.csv`.
 
 **Races are saved.** Every race, from `TAB` until autonomous mode ends (`TAB`, an arrow key, `SPACE`, lost video or `ESC`), is saved to `races/<date_time>/`:
 
@@ -255,6 +307,7 @@ The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top 
 | `original.mp4` | the camera video |
 | `overlay.mp4` | the same with the lane lines and the Wheel % / Speed % sent |
 | `commands.csv` | `time, frame, wheel, speed`, one row per camera frame |
+| `laps.csv` | `lap, lap_time, total_time`, if laps were counted with `L` |
 
 `--demo` races are not saved (it is not the real car). `races/` is not uploaded to git (videos are large); copy the races you want to keep or hand in.
 
