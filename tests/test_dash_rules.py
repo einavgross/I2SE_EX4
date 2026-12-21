@@ -27,7 +27,7 @@ def test_first_dash_near_the_cars_axis_and_none_far_to_the_side():
     assert _with(ctl, [[20, 15], [26, 17], [32, 19]], [4, 4, 4])       # 15 cm: still ahead
     ctl.path = None
     assert _with(ctl, [[15, 0], [21, 2], [27, 30]], [4, 4, 4])
-    assert len(ctl.path) == 2                           # the dash 30 cm aside is dropped
+    assert len(ctl.path_dashes) == 2                    # the dash 30 cm aside is dropped
 
 
 def test_two_small_dashes_across_the_car_are_a_broken_solid_line():

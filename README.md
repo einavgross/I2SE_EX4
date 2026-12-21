@@ -283,6 +283,18 @@ Allowing longer dashes (10 cm instead of 8) was also tried: the dashes seen acro
 
 Replaying that race, the car no longer follows the limit line or the floor. It drives between the limits and keeps the turn when the line is lost. On the other races the wheel jerk is unchanged or lower, and the car now stops in the frames where no mat is in view, instead of following marks on the floor. In the simulator (both tracks, 20–30 %, three starts) it drives the same laps, with no line crossed. The checks are in `tests/test_dash_rules.py`.
 
+**Lane topology and robust curve fitting.** All tuning constants for this are in [controller/tuning.py](controller/tuning.py) (`PERCEPTION`).
+
+| Check | What it does |
+|---|---|
+| Topology | On every scanline across the lane: left limit < dashed line < right limit. A limit with more than 20 % of its points on the wrong side of the dashed line (it crosses or folds over it) is dropped. |
+| Folded lines | A line whose heading turns more than 8° per cm in total (zigzag, folded back) is rejected. Good lines in the races: 99 % under 4.7°/cm. |
+| Robust fit | The dashed line is fitted with a degree-2 curve along its length, with the Huber loss, so one dash off the line barely moves it. The car steers by the fitted curve, only over the dashes seen (no extrapolation). |
+| Curvature bound | A fitted line sharper than a 8 cm radius is not the lane: the car turns no tighter than ~10 cm. Good lines: 99 % under 0.09 /cm. |
+| Jump | A line more than 8 cm from the last accepted one (moved with the car's estimated motion, checked for 0.15 s) is a jump to another line, and is rejected. Comparing without the car's motion rejected real lines at speed. |
+
+Replaying four races, the frames at full lock dropped by 40–50 % and the wheel jerk rose by about 10 %. In the simulator (both tracks, 20–30 %, three starts) it drives the same laps, with no line crossed. Using the fit only for the checks, while steering by the raw dashes, made the car leave the tight track at 30 %. The checks are in `tests/test_lane_topology.py`.
+
 **Race time and laps.** The race time is shown at the top right of the window and in `overlay.mp4`, with the number of laps, the current lap time, and the last and best lap times. It starts with `TAB` (each `TAB` is a new race), or when driving by hand, with the first move. It stops when the race ends. The car has no map, so a lap is counted by pressing `L` as it crosses the start line.
 
 **Races are saved.** Every race, from `TAB` until autonomous mode ends (`TAB`, an arrow key, `SPACE`, lost video or `ESC`), is saved to `races/<date_time>/`:

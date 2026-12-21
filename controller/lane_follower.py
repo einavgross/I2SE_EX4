@@ -94,7 +94,10 @@ class LaneFollower:
                  # within `start_max_right_cm` of the car's axis, no dash further than
                  # `dash_max_right_cm` to the side, only on the mat (`mat_hsv`), and a line
                  # of just 2 dashes not more than `cross_max_deg` across the car's heading
-                 start_max_right_cm=None, dash_max_right_cm=None, mat_hsv=None, cross_max_deg=None):
+                 start_max_right_cm=None, dash_max_right_cm=None, mat_hsv=None, cross_max_deg=None,
+                 # lane topology and robust fitting (real car; see controller/tuning.py)
+                 topology_max_wrong=None, fold_max_deg_per_cm=None, fit_huber_cm=None,
+                 fit_for_control=False, kappa_max_per_cm=None, max_shift_cm=None, shift_max_age_s=0.3):
         cam = replace(camera or CameraParams(), noise_std=0, blur=0)
         self.car = car or CarParams()        # nominal car model, for dead reckoning only
         self.hold_s, self.search_speed, self.search_kp = hold_s, search_speed, search_kp
@@ -130,6 +133,9 @@ class LaneFollower:
         self.mat_hsv, self.cross_max = mat_hsv, cross_max_deg
         self.mat_fill_cm = 2.0                          # lines on the mat are filled over this
         self.cross_small = 1.6                          # cm^2: a dash this small may be a piece
+        self.topology_max_wrong, self.fold_max = topology_max_wrong, fold_max_deg_per_cm
+        self.fit_huber, self.fit_for_control = fit_huber_cm, fit_for_control
+        self.kappa_max, self.max_shift, self.shift_max_age = kappa_max_per_cm, max_shift_cm, shift_max_age_s
 
         # Bird's-eye pixel (col, row) -> ground (fwd, right). Row 0 = far, col 0 = left.
         s = self.s
@@ -162,6 +168,10 @@ class LaneFollower:
         self.lane_width = self.lane_width0            # learned from the limits
         self.since_dashes = math.inf                  # s since the dashed line was seen
         self.angle_f = None                           # filtered target angle (deg)
+        self.path_dashes = None                       # the dash centers of the line (drawn)
+        self.fit = None                               # robust fit of the line, every 1 cm
+        self._prev_fit, self._fit_age = None, math.inf  # last accepted fit, odometry frame
+        self.rejected = None                          # why the last line was not followed
         self._recent = deque()                        # (time, wheel) while following
         self._clock = 0.0
         self.resume()
@@ -295,12 +305,91 @@ class LaneFollower:
             small = len(self.dash_areas) == len(self.dashes) and max(self.dash_areas[k]) < self.cross_small
             if small and math.degrees(math.atan2(abs(d[1]), d[0])) > self.cross_max:
                 self.path = None                        # pieces of a solid line seen across
+        self.path_dashes = self.path
+        self._fit_age += self.dt
+        if self.path is not None:
+            self.path = self._sane_line(self.path)      # topology, fold, fit, curvature, jump
         if self.path is not None and self.fan_back is not None:
-            d = np.hypot(self.path[:, 0], self.path[:, 1])
+            d = np.hypot(self.path_dashes[:, 0], self.path_dashes[:, 1])
             if np.any(d < np.maximum.accumulate(d) - self.fan_back):   # comes back to the car
                 self.path = None
         self.find_limits(self.path if self.path is not None else last)
+        self._check_topology()
         return self.path is not None
+
+    # ------------------------------------------------ step 1: perception sanity
+    @staticmethod
+    def _turn_density(line):
+        """Total variation of the heading along a polyline: degrees turned per cm."""
+        seg = np.diff(line, axis=0)
+        L = np.hypot(seg[:, 0], seg[:, 1])
+        seg, L = seg[L > 1e-6], L[L > 1e-6]
+        if len(seg) < 2:
+            return 0.0
+        hd = np.unwrap(np.arctan2(seg[:, 1], seg[:, 0]))
+        return float(np.degrees(np.abs(np.diff(hd)).sum()) / max(L.sum(), 1e-6))
+
+    def _robust_fit(self, pts):
+        """Degree-2 curve x(s), y(s) in the distance s along the dashes, fitted with the
+        Huber loss (IRLS). Sampled every 1 cm over the dashes only: no extrapolation."""
+        s_ = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])
+        if s_[-1] < 1e-6:
+            return pts, 0.0
+        deg = 2 if len(pts) >= 4 else 1
+        w = np.ones(len(pts))
+        for _ in range(5):
+            coef = [np.polyfit(s_, pts[:, k], deg, w=np.sqrt(w)) for k in range(2)]
+            r = np.hypot(*(np.column_stack([np.polyval(c, s_) for c in coef]) - pts).T)
+            w = np.where(r <= self.fit_huber, 1.0, self.fit_huber / np.maximum(r, 1e-9))
+        u = np.linspace(0.0, s_[-1], max(int(s_[-1]) + 1, 2))
+        fit = np.column_stack([np.polyval(c, u) for c in coef])
+        kappa = 0.0
+        if deg == 2:                                    # |x'y'' - y'x''| / (x'^2 + y'^2)^1.5
+            d1 = [np.polyval(np.polyder(c), u) for c in coef]
+            d2 = [np.polyval(np.polyder(c, 2), u) for c in coef]
+            kappa = float(np.max(np.abs(d1[0] * d2[1] - d1[1] * d2[0]) /
+                                 np.maximum(d1[0] ** 2 + d1[1] ** 2, 1e-9) ** 1.5))
+        return fit, kappa
+
+    def _sane_line(self, path):
+        """The dashed line if it passes the perception checks (else None, and the reason
+        in self.rejected): not folded, a smooth curve no sharper than the car can drive,
+        and not jumped from the last frame's line. Returns the fitted curve when
+        fit_for_control, else the dashes."""
+        self.rejected = None
+        if self.fold_max is not None and len(path) >= 3 and self._turn_density(path) > self.fold_max:
+            self.rejected = "folded"
+            return None
+        if self.fit_huber is None:
+            return path
+        fit, kappa = self._robust_fit(path)
+        if self.kappa_max is not None and kappa > self.kappa_max:
+            self.rejected = "too_curved"
+            return None
+        if (self.max_shift is not None and self._prev_fit is not None
+                and self._fit_age <= self.shift_max_age):
+            prev = self._to_car(self._prev_fit)         # moved with the car since then
+            off, alongside = self._side_distance(fit, prev)
+            if alongside.any() and np.percentile(np.abs(off[alongside]), 90) > self.max_shift:
+                self.rejected = "jumped"
+                return None
+        self.fit, self._prev_fit, self._fit_age = fit, self._to_odo(fit), 0.0   # ground-fixed
+        return fit if self.fit_for_control else path
+
+    def _check_topology(self):
+        """left limit < dashed line < right limit on every scanline across the lane: a limit
+        with too many points on the wrong side of the line (or folded) is dropped."""
+        if self.topology_max_wrong is None or self.path is None or len(self.path) < 2:
+            return
+        for side, sign in (("left", -1.0), ("right", 1.0)):
+            line = self.limits[side]
+            if line is None or len(line) < 2:
+                continue
+            off, alongside = self._side_distance(line, self.path)
+            wrong = (off * sign <= 0) & alongside
+            folded = self.fold_max is not None and len(line) >= 3 and self._turn_density(line) > self.fold_max
+            if folded or (alongside.any() and wrong.sum() > self.topology_max_wrong * alongside.sum()):
+                self.limits[side] = None
 
     @property
     def _tracking(self):
@@ -674,7 +763,8 @@ class LaneFollower:
             if len(pts) > 1:
                 cv2.polylines(img, [np.round(pts * 16).astype(np.int32)], False, YELLOW,
                               max(2, int(3 * scale)), cv2.LINE_AA, 4)
-            for p in pts:
+            dots = self.path_dashes if self.path_dashes is not None and self.state == "FOLLOW" else self.path
+            for p in self._ground_to_image(dots) * scale:
                 cv2.circle(img, (int(p[0]), int(p[1])), max(2, int(2 * scale)), YELLOW, -1)
         if self.target is not None and self.target[0] > self.near:   # in view only
             tx, ty = self._ground_to_image([self.target])[0] * scale
