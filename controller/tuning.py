@@ -111,3 +111,26 @@ STATE = dict(
     blend_s=0.2,
     log_events=True,                 # print every LOST reason change on the console
 )
+
+
+# --------------------------------------------------------------------------------------
+# Safe recovery after LOST (race 2026-12-22 00:24: lost in a sharp curve, the car swung
+# the wrong way, then came back to full speed on the first frame it saw a line again)
+# --------------------------------------------------------------------------------------
+RECOVERY = dict(
+    # After the line was lost, Speed stays at v_min (the curve speed) until the line has
+    # been seen on this many frames in a row: one noisy sighting is not enough.
+    reacq_frames=4,
+    # While lost, hold the wheel the car had just before (smoothed over hold_smooth_s, so a
+    # last misread frame does not set it), and let it return to straight only slowly
+    # (time constant hold_decay_s), instead of steering along a guessed line.
+    hold_decay_s=1.5,
+    hold_smooth_s=0.15,
+    # A line seen more than this many degrees across the car does not update the Kalman
+    # filter (extended to 12 cm ahead it lands far off); a held line that leaves the view
+    # is not drawn.
+    kf_max_heading_deg=60.0,
+    # A line whose target is nearer than the view's edge, or flips to the other side by
+    # more than this many degrees in one frame, is rejected (at most 2 frames in a row).
+    flip_max_deg=45.0,
+)

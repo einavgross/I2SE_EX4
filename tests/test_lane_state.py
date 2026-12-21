@@ -133,3 +133,69 @@ def test_low_confidence_reason():
     ctl.path_dashes = None                               # nothing like a line at all
     ctl(PINK)
     assert ctl.reason == "no_center"
+
+
+# ---- safe recovery (controller/tuning.py RECOVERY), race 2026-12-22 00:24 -------------
+from controller.tuning import RECOVERY  # noqa: E402
+
+
+def test_lost_mid_curve_keeps_the_turn_and_decays_slowly():
+    ctl = _ctl()
+    for _ in range(15):
+        _follow_line(ctl, _arc(0.06))
+    turning = ctl._wheel_s
+    assert turning > 57
+    ctl.kf.x = np.array([-24.0, 85.0])                  # a wild guess (line seen across)
+    wheels = []
+    for _ in range(int(0.6 * FPS)):
+        w, s = ctl(PINK)
+        wheels.append(w)
+        assert ctl.state == "LOST" and s == ctl.min_speed
+    assert min(wheels) > 50                              # never swings the other way
+    want = 50 + (turning - 50) * math.exp(-0.6 / RECOVERY["hold_decay_s"])
+    assert abs(wheels[-1] - want) < 3                    # back toward straight, slowly
+
+
+def test_speed_stays_at_v_min_until_the_line_is_seen_on_several_frames():
+    ctl = _ctl()
+    for _ in range(10):
+        _follow_line(ctl, _arc(0.0))
+    for _ in range(3):
+        ctl(PINK)                                        # lost for a moment
+    speeds = []
+    for k in range(RECOVERY["reacq_frames"] + 6):
+        ctl.state = "LOST" if k == 0 else ctl.state
+        ctl._valid_run += 1                              # what __call__ counts
+        speeds.append(_follow_line(ctl, _arc(0.0))[1])
+    n = RECOVERY["reacq_frames"]
+    assert all(s == ctl.min_speed for s in speeds[: n - 1])
+    assert speeds[-1] > ctl.min_speed                    # then back up (at speed_rate)
+    assert not ctl._recovering
+
+
+def test_steep_lines_do_not_update_the_filter_but_keep_it_sure():
+    ctl = _ctl()
+    for _ in range(10):
+        _follow_line(ctl, _arc(0.0))
+    x = ctl.kf.x.copy()
+    z = (-24.0, 85.0, 0.0)                               # a line seen almost across the car
+    assert not ctl._kf_usable(z)
+    ctl.kf.P = ctl.kf.P * 50
+    ctl.kf.seen()
+    assert np.allclose(ctl.kf.x, x) and ctl.kf.trace <= np.trace(ctl.kf.r) + 1e-9
+
+
+def test_outlier_lines_are_rejected():
+    ctl = _ctl()
+    back = np.array([[28.4, 3.0], [26.2, 10.6], [22.8, 17.9]])   # comes back to the car
+    ctl.path_dashes = back
+    assert ctl._not_an_outlier(back) is None and ctl.rejected == "backward"
+    right, left = _arc(0.0, e_y=10.0), _arc(0.0, e_y=-10.0)
+    ctl.path_dashes = None
+    ctl.since_dashes = 0.05
+    assert ctl._not_an_outlier(right) is not None       # +24 deg
+    for _ in range(2):                                   # flips to -24 deg: rejected twice
+        assert ctl._not_an_outlier(left) is None and ctl.rejected == "flipped"
+    assert ctl._not_an_outlier(left) is not None        # ...then believed: it may be real
+    near = np.array([[6.0, 0.0], [7.0, 0.5]])            # target nearer than the view
+    assert ctl._not_an_outlier(near) is None and ctl.rejected == "out_of_view"

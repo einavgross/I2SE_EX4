@@ -110,7 +110,10 @@ class LaneFollower:
                  # covariance-gated hold when the line is lost (real car; tuning.py STATE)
                  p_max=None, p_max_frames=3, tau_track=None, track_near_cm=25.0, blend_s=0.0,
                  kf_q=(5.0, 100.0), kf_q_lost=(20.0, 150.0), kf_r=(2.0, 25.0), kf_gate=16.0,
-                 kf_r_low_conf=3.0, kf_r_limits=4.0, log_events=False):
+                 kf_r_low_conf=3.0, kf_r_limits=4.0, log_events=False,
+                 # safe recovery (real car; tuning.py RECOVERY)
+                 reacq_frames=None, hold_decay_s=None, hold_smooth_s=0.15,
+                 kf_max_heading_deg=None, flip_max_deg=None):
         cam = replace(camera or CameraParams(), noise_std=0, blur=0)
         self.car = car or CarParams()        # nominal car model, for dead reckoning only
         self.hold_s, self.search_speed, self.search_kp = hold_s, search_speed, search_kp
@@ -159,6 +162,8 @@ class LaneFollower:
         self.p_max, self.p_max_frames, self.tau_track = p_max, p_max_frames, tau_track
         self.track_near, self.blend_s = track_near_cm, blend_s
         self.kf_r_low_conf, self.kf_r_limits, self.log_events = kf_r_low_conf, kf_r_limits, log_events
+        self.reacq_frames, self.hold_decay, self.hold_smooth = reacq_frames, hold_decay_s, hold_smooth_s
+        self.kf_max_heading, self.flip_max = kf_max_heading_deg, flip_max_deg
         self.kf = LaneKalman(kf_q, kf_q_lost, kf_r, kf_gate)
 
         # Bird's-eye pixel (col, row) -> ground (fwd, right). Row 0 = far, col 0 = left.
@@ -205,6 +210,11 @@ class LaneFollower:
         self._blend = None                            # (wheel when re-found, time since)
         self._frame = None
         self.held = None                              # the held line while LOST (drawn)
+        self._valid_run = 0                           # line frames in a row since a loss
+        self._recovering = False                      # speed kept at v_min until reacq_frames
+        self._wheel_s = None                          # smoothed wheel while following
+        self._hold_wheel = None                       # ...as it was when the line was lost
+        self._prev_raw, self._flips = None, 0         # last target angle; flips rejected
         self.resume()
 
     def resume(self):
@@ -389,9 +399,35 @@ class LaneFollower:
             d = np.hypot(self.path_dashes[:, 0], self.path_dashes[:, 1])
             if np.any(d < np.maximum.accumulate(d) - self.fan_back):   # comes back to the car
                 self.path = None
+        if self.path is not None and self.flip_max is not None:
+            self.path = self._not_an_outlier(self.path)
         self.find_limits(self.path if self.path is not None else last)
         self._check_topology()
         return self.path is not None
+
+    def _not_an_outlier(self, path):
+        """A line whose look-ahead point is outside the view (nearer than its near edge),
+        or whose target flips to the other side by more than flip_max deg in one frame,
+        is an artifact: rejected, but for at most 2 frames in a row (it may be real)."""
+        fwd, right = self._lookahead_point(path)
+        angle = math.degrees(math.atan2(right, max(fwd, 1e-6)))
+        bad = None
+        raw = self.path_dashes if self.path_dashes is not None else path
+        if np.max(raw[:, 0]) - raw[-1, 0] > 3.0:       # comes back toward the car: a line
+            self.rejected = "backward"                  # seen across it, not one to follow
+            return None
+        if fwd < self.near - 0.5:
+            bad = "out_of_view"
+        elif (self._prev_raw is not None and self.since_dashes <= 0.15 and
+              angle * self._prev_raw < 0 and abs(angle - self._prev_raw) > self.flip_max):
+            bad = "flipped"
+        if bad is not None and self._flips < 2:
+            self._flips += 1
+            self.rejected = bad
+            return None
+        self._flips = 0
+        self._prev_raw = angle
+        return path
 
     # ------------------------------------------------ step 1: perception sanity
     @staticmethod
@@ -664,13 +700,16 @@ class LaneFollower:
                     self._blend = [self.wheel, 0.0]     # from the held wheel, smoothly
                 self.resume()
             self._set_reason(None)
-            if kf and (z := measure_line(self.path)) is not None:
+            self._valid_run += 1
+            if kf and (z := measure_line(self.path)) is not None and self._kf_usable(z):
                 low = self.path_dashes is not None and len(self.path_dashes) <= 2
                 self.kf.update(z, self.kf_r_low_conf if low else 1.0)
+            elif kf:                                    # seen, but too steep to measure: the
+                self.kf.seen()                          # car is not lost, so not less sure
             wheel, speed = self._follow()
         elif (center := self._trusted_limits()) is not None:   # dashes missing for a moment
             self.path = center
-            if kf and (z := measure_line(center)) is not None:
+            if kf and (z := measure_line(center)) is not None and self._kf_usable(z):
                 self.kf.update(z, self.kf_r_limits)
             wheel, speed = self._follow("FOLLOW LIMITS")
         elif kf and not self.search_enabled:
@@ -708,8 +747,12 @@ class LaneFollower:
         """The line is not seen: keep driving along the Kalman filter's held line, and stop
         only when it has become too unsure (trace(P) > p_max for p_max_frames frames) or the
         car is off the mat (less than tau_track of the view near the car is pink)."""
+        if self.state != "LOST":                        # just lost: the turn it was making
+            self._hold_wheel = self.wheel if self._wheel_s is None else self._wheel_s
         self.lost_time += self.dt
         self._blend = None
+        self._valid_run = 0
+        self._recovering = self.reacq_frames is not None
         self._p_over = self._p_over + 1 if self.kf.trace > self.p_max else 0
         off = self.tau_track is not None and self._track_cover() < self.tau_track
         if off or self._p_over >= self.p_max_frames or self.kf.x is None:
@@ -721,11 +764,36 @@ class LaneFollower:
         lost = self.lost_time
         self.state = "LOST"
         self._set_reason("low_conf" if self.path_dashes is not None else "no_center")
-        self.path = self.held = self.kf.line(self.lookahead)
+        line = self.kf.line(self.lookahead)
+        self.held = line if self._held_line_sane(line) else None
+        if self.hold_decay is not None:
+            # Keep the turn it was making (smoothed), slowly back toward straight: the car
+            # is usually lost in the middle of a curve, and a guess of where the line is
+            # can be far off (a line seen almost across the car).
+            goal = 50.0 + (self._hold_wheel - 50.0) * math.exp(-lost / self.hold_decay)
+            step = self.wheel_rate * self.dt
+            if self.delta_u_max is not None:
+                step = min(step, self.delta_u_max)
+            self.wheel = float(np.clip(goal, self.wheel - step, self.wheel + step))
+            self.target = None
+            return self.wheel, self.min_speed               # v_min while lost
+        self.path = line
         wheel, speed = self._follow("LOST")
         self.path = None        # a guess: not a reference for finding the line next frame
         self.lost_time = lost
         return wheel, min(speed, self.search_speed)
+
+    def _kf_usable(self, z):
+        """A line seen almost across the car: where it crosses the station is a long
+        extension of it, not a measurement (it put the line 24 cm off, race 2026-12-22)."""
+        return self.kf_max_heading is None or abs(z[1]) <= self.kf_max_heading
+
+    def _held_line_sane(self, line):
+        """The held line is drawn only while it stays in the camera's view."""
+        if self.kf_max_heading is not None and abs(self.kf.x[1]) > self.kf_max_heading:
+            return False
+        return bool(np.all((line[:, 0] >= self.near - 1) & (line[:, 0] <= self.far + 1) &
+                           (np.abs(line[:, 1]) <= self.span)))
 
     def _steer_to(self, target, speed):
         """Drive toward a point (fwd, right). Behind the car -> full lock (no reverse)."""
@@ -919,6 +987,14 @@ class LaneFollower:
             step = self.speed_rate * self.dt
             speed = float(np.clip(speed, self.speed - step, self.speed + step))
         self.speed = float(np.clip(speed, self.min_speed, self.max_speed))
+        if self._recovering:                            # just re-found: v_min until it has
+            if state == "FOLLOW" and self._valid_run >= self.reacq_frames:   # been seen on
+                self._recovering = False                # reacq_frames frames in a row
+            else:
+                self.speed = min(self.speed, self.min_speed)
+        if state in ("FOLLOW", "FOLLOW LIMITS"):
+            a = 1.0 - math.exp(-self.dt / self.hold_smooth) if self.hold_smooth > 0 else 1.0
+            self._wheel_s = self.wheel if self._wheel_s is None else self._wheel_s + a * (self.wheel - self._wheel_s)
         return self.wheel, self.speed
 
     # ---------------------------------------------------------------- overlay

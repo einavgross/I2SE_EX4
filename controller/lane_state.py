@@ -101,6 +101,12 @@ class LaneKalman:
         self.x = F @ self.x + u
         self.P = F @ self.P @ F.T + (self.q_lost if lost else self.q) * dt
 
+    def seen(self):
+        """The line is in view but could not be measured (seen almost across the car): the
+        estimate is kept, and its uncertainty goes back to that of one measurement."""
+        if self.P is not None:
+            self.P = np.minimum(self.P, self.r)
+
     def update(self, z, r_scale=1.0):
         """Correct with a measurement (e_y, e_psi[, kappa]) of the line. One far outside
         the estimate is ignored (False), unless that keeps happening: then the estimate

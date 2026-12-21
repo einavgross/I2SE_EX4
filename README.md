@@ -320,6 +320,17 @@ Replaying four races, the wheel jerk dropped by 7–24 % compared with step 1. I
 
 Replaying six races, the wheel jerk dropped on five of them and the frames at full lock on five. In the simulator (both tracks, 20–30 %, three starts), no line is crossed. Measuring the line at the rear axle instead of 12 cm ahead made the simulator cross lines: a line seen at a steep angle, extended back to the axle, gave offsets of 45 cm. The tests are in `tests/test_lane_state.py`.
 
+**Safe recovery** (`RECOVERY` in [controller/tuning.py](controller/tuning.py)). In race 2026-12-22 00:24 the car lost the line in a sharp right curve while it crossed the line at a steep angle. Extended to 12 cm ahead, those lines put the held line 24 cm to the left, so the car swung left (wheel 70 → 13), then back. It also came back to full speed on the first frame it saw a line again.
+
+| Part | What it does |
+|---|---|
+| Turn hold | While lost, the wheel holds its smoothed value from just before (0.15 s), going back toward straight only slowly (time constant 1.5 s). The Kalman filter still decides when to stop. |
+| Hysteresis | After a loss, Speed stays at v_min (the curve speed) until the line has been seen on 4 frames in a row. |
+| Steep lines | A line more than 60° across the car does not update the filter (its uncertainty goes back to one measurement's: the line is in view). A held line that leaves the view is not drawn. |
+| Outliers | Rejected: a chain that comes back toward the car by more than 3 cm, and for at most 2 frames in a row, a line whose target is nearer than the view or flips to the other side by more than 45°. |
+
+Replaying seven races, the wheel jerk dropped on all of them, the big wheel steps (more than 10 % per frame) by about half, and the frames at full lock from 109 to 12 on the 2026-12-16 race. In the simulator (both tracks, 20–30 %, three starts), no line is crossed.
+
 **Race time and laps.** The race time is shown at the top right of the window and in `overlay.mp4`, with the number of laps, the current lap time, and the last and best lap times. It starts with `TAB` (each `TAB` is a new race), or when driving by hand, with the first move. It stops when the race ends. The car has no map, so a lap is counted by pressing `L` as it crosses the start line.
 
 **Races are saved.** Every race, from `TAB` until autonomous mode ends (`TAB`, an arrow key, `SPACE`, lost video or `ESC`), is saved to `races/<date_time>/`:
