@@ -42,7 +42,7 @@ import cv2
 from car import CarLink, protocol
 from car.link import COMMAND_TIMEOUT
 from controller import LaneFollower, draw_controls
-from controller.tuning import PERCEPTION
+from controller.tuning import CONTROL, PERCEPTION
 from run_sim import ManualDriver, draw_bar, open_video_writer, to_surface
 from run_video import CAMERA, CONTROLLER
 from sim.camera import CameraParams
@@ -86,7 +86,7 @@ LIVE_CONTROLLER = dict(CONTROLLER, far_cm=50.0, start_max_cm=35.0, link_cm=(1.5,
                        d_tau_s=0.1, speed_rate=20.0, hold_s=0.8, hold_peak_s=0.3,
                        fan_back_cm=1.0, start_max_right_cm=18.0, dash_max_right_cm=25.0,
                        mat_hsv=MAT_HSV, cross_max_deg=60.0,
-                       **PERCEPTION)           # topology, robust fit: controller/tuning.py
+                       **PERCEPTION, **CONTROL)   # controller/tuning.py
 CURVE_SPEED = 0.8       # autonomous: speed in sharp curves, as a part of the speed limit
 # ---------------------------------------------------------------------------------------
 RACES_DIR = Path(__file__).resolve().parent / "races"

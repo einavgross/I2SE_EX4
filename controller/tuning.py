@@ -30,3 +30,32 @@ PERCEPTION = dict(
     max_shift_cm=8.0,
     shift_max_age_s=0.15,
 )
+
+
+# --------------------------------------------------------------------------------------
+# Step 2 - curvature-aware control and slew-rate limits (control stability)
+# --------------------------------------------------------------------------------------
+CONTROL = dict(
+    # Pure pursuit: target curvature kappa = 2 sin(alpha) / L to the look-ahead point on
+    # the fitted line, low-passed with this time constant (EMA). Longer = smoother but
+    # later: 0.05 s already made the simulator swing at 30 %.
+    kappa_tau_s=0.03,
+    # L is kept between these (cm). A look-ahead point close to the car (a short chain)
+    # would give a huge kappa and a wheel swing for a small sideways error; a far one (the
+    # chain starts beyond the 22 cm look-ahead, e.g. after a yawed start) would steer too
+    # little, and with 0.25 s latency the simulator left the mat.
+    pursuit_min_l_cm=22.0,
+    pursuit_max_l_cm=30.0,
+    # One frame may change kappa at most this much (1/cm): only outliers are cut. A sharp
+    # corner moves kappa ~0.02-0.03 per frame and must pass (the old 8 deg/frame clamp on
+    # the angle cost 2-3 frames at the corner of race 2026-12-21 21:49).
+    kappa_jump_per_cm=0.04,
+    limits_kappa_jump_per_cm=0.005,  # following the solid lines only: trusted less
+    # Steering slew-rate clamp: |u_t - u_t-1| <= delta_u_max (Wheel % per frame).
+    delta_u_max=15.0,
+    # Speed from curvature: v = clip(v_max / (1 + k_kappa |kappa|), v_min, v_max), with
+    # v_min = 80 % of the limit (slower turns were too slow on the real car). 10 reaches
+    # v_min at a 30 deg target, like the old rule; 2-4 took the corners too fast (the
+    # simulator left the track at 30 %).
+    k_kappa=10.0,
+)

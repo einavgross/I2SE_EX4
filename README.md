@@ -295,6 +295,17 @@ Replaying that race, the car no longer follows the limit line or the floor. It d
 
 Replaying four races, the frames at full lock dropped by 40–50 % and the wheel jerk rose by about 10 %. In the simulator (both tracks, 20–30 %, three starts) it drives the same laps, with no line crossed. Using the fit only for the checks, while steering by the raw dashes, made the car leave the tight track at 30 %. The checks are in `tests/test_lane_topology.py`.
 
+**Curvature-aware steering and speed.** The constants are in [controller/tuning.py](controller/tuning.py) (`CONTROL`).
+
+| Part | What it does |
+|---|---|
+| Pure pursuit | The car steers by the curvature of the arc from the car to the look-ahead point on the fitted line: κ = 2 sin α / L, with L kept within 22–30 cm. A nearer point would swing the wheel for a small sideways error; a farther one (the chain starts beyond the look-ahead, for example after a yawed start) would steer too little. |
+| κ filter | κ is low-passed (EMA, 0.03 s). In one frame it may move at most 0.04 /cm, or 0.005 /cm while following the solid lines. A real sharp corner moves κ by 0.02–0.03 per frame, so it passes. |
+| Slew rate | The wheel moves at most 15 % per frame (and still at most 300 %/s). |
+| Speed | v = clip(v_max / (1 + 10 · \|κ\|), v_min, v_max), with v_min = 80 % of the limit. At a 30° target this reaches v_min, like the old rule. With 2–4 the car took the corners too fast, and the simulator left the track at 30 %. |
+
+Replaying four races, the wheel jerk dropped by 7–24 % compared with step 1. In the simulator (both tracks, 20–30 %, three starts), no line is crossed. A longer EMA (0.05 s) made the simulator swing at 30 %. The tests are in `tests/test_curvature_control.py`.
+
 **Race time and laps.** The race time is shown at the top right of the window and in `overlay.mp4`, with the number of laps, the current lap time, and the last and best lap times. It starts with `TAB` (each `TAB` is a new race), or when driving by hand, with the first move. It stops when the race ends. The car has no map, so a lap is counted by pressing `L` as it crosses the start line.
 
 **Races are saved.** Every race, from `TAB` until autonomous mode ends (`TAB`, an arrow key, `SPACE`, lost video or `ESC`), is saved to `races/<date_time>/`:

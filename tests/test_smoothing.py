@@ -11,9 +11,11 @@ from run_car import real_lane_follower
 FPS = 20
 
 
-def _ctl():
+def _ctl(pursuit=False):
     ctl = real_lane_follower(640, 360, FPS)
     ctl.dt = 1 / FPS
+    if not pursuit:             # the 8 deg/frame target-angle clamp (step 2 off); the
+        ctl.kappa_tau = None    # curvature version is tested in test_curvature_control.py
     ctl.max_speed, ctl.min_speed = 20, 16
     return ctl
 
@@ -67,7 +69,7 @@ def test_limits_far_from_the_steering_are_not_trusted():
 def test_derivative_is_low_passed():
     def kick(d_tau):
         ctl = _ctl()
-        ctl.d_tau, ctl.wheel_rate = d_tau, math.inf     # only the D term differs
+        ctl.d_tau, ctl.wheel_rate, ctl.delta_u_max = d_tau, math.inf, None   # only D differs
         for _ in range(10):
             _drive(ctl, _line(0))
         before = ctl.wheel

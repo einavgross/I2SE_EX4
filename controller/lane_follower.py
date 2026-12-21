@@ -97,7 +97,11 @@ class LaneFollower:
                  start_max_right_cm=None, dash_max_right_cm=None, mat_hsv=None, cross_max_deg=None,
                  # lane topology and robust fitting (real car; see controller/tuning.py)
                  topology_max_wrong=None, fold_max_deg_per_cm=None, fit_huber_cm=None,
-                 fit_for_control=False, kappa_max_per_cm=None, max_shift_cm=None, shift_max_age_s=0.3):
+                 fit_for_control=False, kappa_max_per_cm=None, max_shift_cm=None, shift_max_age_s=0.3,
+                 # curvature-aware control (real car; see controller/tuning.py CONTROL)
+                 kappa_tau_s=None, kappa_jump_per_cm=math.inf, limits_kappa_jump_per_cm=None,
+                 delta_u_max=None, k_kappa=None, pursuit_min_l_cm=1.0,
+                 pursuit_max_l_cm=math.inf):
         cam = replace(camera or CameraParams(), noise_std=0, blur=0)
         self.car = car or CarParams()        # nominal car model, for dead reckoning only
         self.hold_s, self.search_speed, self.search_kp = hold_s, search_speed, search_kp
@@ -136,6 +140,10 @@ class LaneFollower:
         self.topology_max_wrong, self.fold_max = topology_max_wrong, fold_max_deg_per_cm
         self.fit_huber, self.fit_for_control = fit_huber_cm, fit_for_control
         self.kappa_max, self.max_shift, self.shift_max_age = kappa_max_per_cm, max_shift_cm, shift_max_age_s
+        self.kappa_tau, self.kappa_jump = kappa_tau_s, kappa_jump_per_cm
+        self.limits_kappa_jump = kappa_jump_per_cm if limits_kappa_jump_per_cm is None else limits_kappa_jump_per_cm
+        self.delta_u_max, self.k_kappa = delta_u_max, k_kappa
+        self.pursuit_min_l, self.pursuit_max_l = pursuit_min_l_cm, pursuit_max_l_cm
 
         # Bird's-eye pixel (col, row) -> ground (fwd, right). Row 0 = far, col 0 = left.
         s = self.s
@@ -168,6 +176,7 @@ class LaneFollower:
         self.lane_width = self.lane_width0            # learned from the limits
         self.since_dashes = math.inf                  # s since the dashed line was seen
         self.angle_f = None                           # filtered target angle (deg)
+        self.kappa = self.kappa_f = None              # pure-pursuit curvature, raw / filtered (1/cm)
         self.path_dashes = None                       # the dash centers of the line (drawn)
         self.fit = None                               # robust fit of the line, every 1 cm
         self._prev_fit, self._fit_age = None, math.inf  # last accepted fit, odometry frame
@@ -574,7 +583,7 @@ class LaneFollower:
         elif found:
             if not self.state.startswith("FOLLOW"):     # just re-found the line
                 if self.lost_time > self.hold_s:        # lost for long: start the filter afresh
-                    self.angle_f = None
+                    self.angle_f = self.kappa_f = None
                 self.resume()
             wheel, speed = self._follow()
         elif (center := self._trusted_limits()) is not None:   # dashes missing for a moment
@@ -702,6 +711,24 @@ class LaneFollower:
         peak = max(wheels, key=lambda w: abs(w - 50)) if wheels else None
         return peak if peak is not None and abs(peak - 50) >= 5 else None
 
+    def _pursuit_angle(self, fwd, right, state):
+        """Pure pursuit: the curvature of the arc from the car through the look-ahead point,
+        kappa = 2 sin(alpha) / L (1/cm, + = right). Low-passed (EMA, kappa_tau_s); one frame
+        may change it at most kappa_jump (an outlier, not a corner). Returned as the target
+        angle that arc has at the nominal look-ahead, so the steering gain kp is unchanged."""
+        # A near point must not over-steer; a far one (the chain starts beyond the
+        # look-ahead) must not under-steer.
+        L = float(np.clip(math.hypot(fwd, right), self.pursuit_min_l, self.pursuit_max_l))
+        self.kappa = 2.0 * math.sin(math.atan2(right, max(fwd, 1e-6))) / L
+        jump = self.limits_kappa_jump if state == "FOLLOW LIMITS" else self.kappa_jump
+        if self.kappa_f is None:
+            self.kappa_f = self.kappa
+        else:
+            a = 1.0 - math.exp(-self.dt / self.kappa_tau) if self.kappa_tau > 0 else 1.0
+            self.kappa_f += a * float(np.clip(self.kappa - self.kappa_f, -jump, jump))
+        self.angle_f = math.degrees(math.asin(float(np.clip(self.kappa_f * self.lookahead / 2, -1, 1))))
+        return self.angle_f
+
     def _filter_angle(self, angle, jump):
         """Low-pass the target angle; one frame may move it at most `jump` deg."""
         if self.angle_f is None:
@@ -719,7 +746,10 @@ class LaneFollower:
         fwd, right = self._lookahead_point(pts)
         self.target = (fwd, right)
         raw = math.degrees(math.atan2(right, max(fwd, 1e-6)))     # + = target to the right
-        angle = self._filter_angle(raw, self.limits_jump if state == "FOLLOW LIMITS" else self.target_jump)
+        if self.kappa_tau is None:
+            angle = self._filter_angle(raw, self.limits_jump if state == "FOLLOW LIMITS" else self.target_jump)
+        else:
+            angle = self._pursuit_angle(fwd, right, state)
         d_angle = 0.0 if self.prev_angle is None else (angle - self.prev_angle) / self.dt
         if self.d_tau > 0:                              # a noisy target must not kick the wheel
             self.d_angle_f += (1.0 - math.exp(-self.dt / self.d_tau)) * (d_angle - self.d_angle_f)
@@ -727,6 +757,8 @@ class LaneFollower:
         self.prev_angle = angle
         wheel = float(np.clip(50 + self.kp * angle + self.kd * d_angle, 0, 100))
         step = self.wheel_rate * self.dt                # the wheel may move this much per frame
+        if self.delta_u_max is not None:                # slew-rate clamp: |u_t - u_t-1| <= max
+            step = min(step, self.delta_u_max)
         self.wheel = float(np.clip(wheel, self.wheel - step, self.wheel + step))
         if self.hold_peak is not None:
             self._clock += self.dt
@@ -740,8 +772,11 @@ class LaneFollower:
             seg = np.diff(pts, axis=0)
             hd = np.degrees(np.arctan2(seg[:, 1], seg[:, 0]))
             turn = abs(hd[-1] - hd[0])
-        slow = min(1.0, max(abs(angle) / self.slow_angle, turn / self.slow_turn))
-        speed = float(self.max_speed - (self.max_speed - self.min_speed) * slow)
+        if self.k_kappa is not None and self.kappa_f is not None:   # v = v_max / (1 + k |kappa|)
+            speed = self.max_speed / (1.0 + self.k_kappa * abs(self.kappa_f))
+        else:
+            slow = min(1.0, max(abs(angle) / self.slow_angle, turn / self.slow_turn))
+            speed = float(self.max_speed - (self.max_speed - self.min_speed) * slow)
         if self.speed > 0 and math.isfinite(self.speed_rate):   # no speed jumps while driving
             step = self.speed_rate * self.dt
             speed = float(np.clip(speed, self.speed - step, self.speed + step))
