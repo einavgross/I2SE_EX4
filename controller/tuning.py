@@ -133,4 +133,16 @@ RECOVERY = dict(
     # A line whose target is nearer than the view's edge, or flips to the other side by
     # more than this many degrees in one frame, is rejected (at most 2 frames in a row).
     flip_max_deg=45.0,
+    # Sharp corners at the mat edge (races 2026-12-22 00:51 and 01:03): the line leaves the
+    # view while the turn still tightens, so the smoothed wheel is too little. Hold the
+    # hardest turn of the last 0.3 s instead (same side), unchanged for hold_keep_s, then
+    # the slow return above.
+    hold_peak_turn=True,
+    hold_keep_s=0.4,
+    # While turning hard (smoothed wheel more than turn_wide_min from 50), look for the
+    # line further out on that side: dashes up to turn_wide_dash_cm, chain starts up to
+    # turn_wide_start_cm (instead of 25 / 18 cm). The other side stays narrow.
+    turn_wide_dash_cm=40.0,
+    turn_wide_start_cm=30.0,
+    turn_wide_min=20.0,
 )

@@ -327,6 +327,8 @@ Replaying six races, the wheel jerk dropped on five of them and the frames at fu
 | Turn hold | While lost, the wheel holds its smoothed value from just before (0.15 s), going back toward straight only slowly (time constant 1.5 s). The Kalman filter still decides when to stop. |
 | Hysteresis | After a loss, Speed stays at v_min (the curve speed) until the line has been seen on 4 frames in a row. |
 | Steep lines | A line more than 60° across the car does not update the filter (its uncertainty goes back to one measurement's: the line is in view). A held line that leaves the view is not drawn. |
+| Tightening turn | Races 2026-12-22 00:51 and 01:03: at sharp corners next to the mat edge the line leaves the view while the turn is still tightening, and the smoothed wheel (~72) was too little. The hold takes the hardest turn of the last 0.3 s instead (same side, ~85–90), keeps it for 0.4 s, then eases off as above. |
+| Wide view on the turning side | While the smoothed wheel is more than 20 from straight, dashes up to 40 cm and chain starts up to 30 cm to that side are accepted (instead of 25 / 18 cm). The other side stays narrow. In race 01:03 at 0:16 this finds the line far to the right again, where the car had stopped. |
 | Outliers | Rejected: a chain that comes back toward the car by more than 3 cm, and for at most 2 frames in a row, a line whose target is nearer than the view or flips to the other side by more than 45°. |
 
 Replaying seven races, the wheel jerk dropped on all of them, the big wheel steps (more than 10 % per frame) by about half, and the frames at full lock from 109 to 12 on the 2026-12-16 race. In the simulator (both tracks, 20–30 %, three starts), no line is crossed.

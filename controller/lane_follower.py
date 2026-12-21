@@ -113,7 +113,9 @@ class LaneFollower:
                  kf_r_low_conf=3.0, kf_r_limits=4.0, log_events=False,
                  # safe recovery (real car; tuning.py RECOVERY)
                  reacq_frames=None, hold_decay_s=None, hold_smooth_s=0.15,
-                 kf_max_heading_deg=None, flip_max_deg=None):
+                 kf_max_heading_deg=None, flip_max_deg=None,
+                 hold_peak_turn=False, hold_keep_s=0.0,
+                 turn_wide_dash_cm=None, turn_wide_start_cm=None, turn_wide_min=20.0):
         cam = replace(camera or CameraParams(), noise_std=0, blur=0)
         self.car = car or CarParams()        # nominal car model, for dead reckoning only
         self.hold_s, self.search_speed, self.search_kp = hold_s, search_speed, search_kp
@@ -164,6 +166,9 @@ class LaneFollower:
         self.kf_r_low_conf, self.kf_r_limits, self.log_events = kf_r_low_conf, kf_r_limits, log_events
         self.reacq_frames, self.hold_decay, self.hold_smooth = reacq_frames, hold_decay_s, hold_smooth_s
         self.kf_max_heading, self.flip_max = kf_max_heading_deg, flip_max_deg
+        self.hold_peak_turn, self.hold_keep = hold_peak_turn, hold_keep_s
+        self.turn_wide_dash, self.turn_wide_start, self.turn_wide_min = \
+            turn_wide_dash_cm, turn_wide_start_cm, turn_wide_min
         self.kf = LaneKalman(kf_q, kf_q_lost, kf_r, kf_gate)
 
         # Bird's-eye pixel (col, row) -> ground (fwd, right). Row 0 = far, col 0 = left.
@@ -322,7 +327,7 @@ class LaneFollower:
         dist = np.hypot(dashes[:, 0], dashes[:, 1])
         near = dist < self.start_max
         if self.start_max_right is not None and self._tracking:   # the line starts ahead
-            near &= np.abs(dashes[:, 1]) <= self.start_max_right
+            near &= self._within_side(dashes[:, 1], self.start_max_right, self.turn_wide_start)
         cand = np.flatnonzero(near)
         if cand.size == 0:
             return None
@@ -512,6 +517,16 @@ class LaneFollower:
         At the start, or lost longer, the whole view (a car put down at an angle)."""
         return self.since_dashes <= 1.0
 
+    def _within_side(self, right, limit, wide):
+        """|right| <= limit, but up to `wide` cm on the side the car is turning to hard (the
+        smoothed wheel more than turn_wide_min from straight): in a sharp corner the line
+        goes far to that side. The other side stays narrow (floor, other loops)."""
+        ok = np.abs(right) <= limit
+        if wide is not None and self._wheel_s is not None and abs(self._wheel_s - 50) > self.turn_wide_min:
+            side = 1.0 if self._wheel_s > 50 else -1.0
+            ok |= (right * side > 0) & (np.abs(right) <= wide)
+        return ok
+
     def _where_the_line_can_be(self, dashes, frame):
         """Only the dashes that can be the middle line: not far to the side (other loops of
         the track, the floor beyond it), and on the pink mat (not marks on the floor)."""
@@ -520,7 +535,7 @@ class LaneFollower:
             areas = np.full(len(dashes), np.inf)
         keep = np.ones(len(dashes), bool)
         if len(dashes) and self.dash_max_right is not None and self._tracking:
-            keep &= np.abs(dashes[:, 1]) <= self.dash_max_right
+            keep &= self._within_side(dashes[:, 1], self.dash_max_right, self.turn_wide_dash)
         if len(dashes) and self.mat_hsv is not None and frame is not None and frame.ndim == 3:
             on = self._mat_mask(frame)
             rows = np.clip(((self.far - dashes[:, 0]) * self.s).astype(int), 0, on.shape[0] - 1)
@@ -749,6 +764,11 @@ class LaneFollower:
         car is off the mat (less than tau_track of the view near the car is pink)."""
         if self.state != "LOST":                        # just lost: the turn it was making
             self._hold_wheel = self.wheel if self._wheel_s is None else self._wheel_s
+            peak = self._peak_turn() if self.hold_peak_turn else None
+            if (peak is not None and (peak - 50) * (self._hold_wheel - 50) > 0 and
+                    abs(peak - 50) > abs(self._hold_wheel - 50)):
+                self._hold_wheel = peak                 # the hardest turn of the last 0.3 s:
+                # in a sharp corner the line leaves the view while the turn still tightens
         self.lost_time += self.dt
         self._blend = None
         self._valid_run = 0
@@ -770,7 +790,8 @@ class LaneFollower:
             # Keep the turn it was making (smoothed), slowly back toward straight: the car
             # is usually lost in the middle of a curve, and a guess of where the line is
             # can be far off (a line seen almost across the car).
-            goal = 50.0 + (self._hold_wheel - 50.0) * math.exp(-lost / self.hold_decay)
+            fade = max(0.0, lost - self.hold_keep)      # kept as it is for hold_keep s
+            goal = 50.0 + (self._hold_wheel - 50.0) * math.exp(-fade / self.hold_decay)
             step = self.wheel_rate * self.dt
             if self.delta_u_max is not None:
                 step = min(step, self.delta_u_max)

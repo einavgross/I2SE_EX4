@@ -199,3 +199,30 @@ def test_outlier_lines_are_rejected():
     assert ctl._not_an_outlier(left) is not None        # ...then believed: it may be real
     near = np.array([[6.0, 0.0], [7.0, 0.5]])            # target nearer than the view
     assert ctl._not_an_outlier(near) is None and ctl.rejected == "out_of_view"
+
+
+def test_lost_while_the_turn_tightens_holds_the_hardest_turn():
+    """Races 2026-12-22 00:51 / 01:03: a sharp corner at the mat edge, the line leaves the
+    view while the wheel is still turning further in."""
+    ctl = _ctl()
+    for _ in range(8):
+        _follow_line(ctl, _arc(0.0))
+    for k in (0.02, 0.04, 0.06, 0.08):                   # the turn tightens
+        _follow_line(ctl, _arc(k, e_y=2.0 + 30 * k))
+    peak = max(w for _, w in ctl._recent)
+    assert peak > ctl._wheel_s + 5                       # the smoothed wheel lags behind
+    wheels = [ctl(PINK)[0] for _ in range(int(RECOVERY["hold_keep_s"] * FPS))]
+    assert ctl._hold_wheel == pytest.approx(peak)
+    assert abs(wheels[-1] - peak) < 1.0                  # kept, not eased off yet
+
+
+def test_the_view_is_wider_on_the_side_the_car_is_turning_to():
+    ctl = _ctl()
+    ctl.since_dashes = 0.0                               # tracking: the narrow view applies
+    right = np.array([30.0, -30.0])
+    ctl._wheel_s = 50.0
+    assert not ctl._within_side(right, ctl.dash_max_right, ctl.turn_wide_dash).any()
+    ctl._wheel_s = 85.0                                  # turning hard right
+    assert ctl._within_side(right, ctl.dash_max_right, ctl.turn_wide_dash).tolist() == [True, False]
+    ctl._wheel_s = 15.0                                  # hard left
+    assert ctl._within_side(right, ctl.dash_max_right, ctl.turn_wide_dash).tolist() == [False, True]
