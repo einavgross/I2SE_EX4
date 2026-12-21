@@ -29,6 +29,18 @@ PERCEPTION = dict(
     # line is younger than max_age (an old reference would reject the real line).
     max_shift_cm=8.0,
     shift_max_age_s=0.15,
+    # ...compared over the first shift_near_cm of the new line only: a jump to another
+    # line moves all of it, while a corner just coming into view bends away further on
+    # (comparing all of it rejected the real line at sharp corners, race 2026-12-21 23:13).
+    shift_near_cm=12.0,
+    # Sharp corners: dashes are linked with at most 40 deg of turn (link_max_turn_deg), but
+    # at the ~90 deg corners the line turns ~45 deg per dash, so the chain stopped and
+    # pointed straight on. When no dash continues the line, the next one may turn up to
+    # link_sharp_deg, if it is within link_sharp_cm and a full-size dash (pieces of the
+    # solid lines next to the track are ~1 cm^2; real dashes 2-3.4 cm^2).
+    link_sharp_deg=60.0,
+    link_sharp_cm=9.0,
+    link_sharp_area_cm2=1.6,
     # Faint dashes: a dash is dark compared with the whole view (dark_ratio of the bright
     # mat). Far, blurred dashes on a bright part of the mat are not, and the line was lost
     # just before a sharp corner (race 2026-12-21 22:32). Also count blobs darker than

@@ -92,3 +92,50 @@ def test_faint_far_dashes_are_found():
     assert old[:, 0].max() < 35 <= new[:, 0].max()    # the far dashes come back
     for d in seen:                                       # ...at the real dashes
         assert np.hypot(*(new - d).T).min() < 1.0
+
+
+def _corner(turns=(45.0, 25.0), step=7.0):
+    """Dashes along a line that goes straight ahead, then turns right ~70 deg over two
+    dashes (like the corners of race 2026-12-21 23:13), then straight again."""
+    pts, p, h = [], np.array([14.0, 0.0]), 0.0
+    for k in range(6):
+        pts.append(p.copy())
+        if k in (2, 3):
+            h += math.radians(turns[k - 2])
+        p = p + step * np.array([math.cos(h), math.sin(h)])
+    return np.array(pts)
+
+
+def test_a_sharp_corner_is_chained():
+    pts = _corner()
+    ctl = _ctl()
+    ctl.path = None
+    ctl.dash_areas = np.full(len(pts), 3.0)
+    assert len(ctl.chain(pts)) == len(pts)              # all the way round the corner
+    ctl.link_sharp = None
+    assert len(ctl.chain(pts)) == 3                      # the old rule stopped at the bend
+
+
+def test_sharp_links_only_to_full_dashes_and_only_as_a_last_resort():
+    pts = _corner()
+    ctl = _ctl()
+    ctl.path = None
+    ctl.dash_areas = np.full(len(pts), 3.0)
+    ctl.dash_areas[3:] = 1.0                             # pieces of a solid line, not dashes
+    assert len(ctl.chain(pts)) == 3
+    # A dash straight on is taken before a sharper one, even if the sharper one is nearer.
+    straight = np.array([[14.0, 0.0], [21.0, 0.0], [28.0, 0.0], [36.5, 0.0], [32.0, 5.0]])
+    ctl.dash_areas = np.full(len(straight), 3.0)
+    assert ctl.chain(straight)[-1].tolist() == [36.5, 0.0]
+
+
+def test_a_corner_coming_into_view_is_not_a_jump():
+    ctl = _ctl()
+    ctl.path = None
+    straight = np.column_stack([np.arange(14.0, 42.0, 7.0), np.zeros(4)])
+    assert ctl._sane_line(straight) is not None
+    corner = _corner()
+    assert ctl._sane_line(corner) is not None and ctl.rejected is None
+    ctl._sane_line(straight)
+    side = straight + [0.0, 12.0]                        # the whole line moved sideways
+    assert ctl._sane_line(side) is None and ctl.rejected == "jumped"

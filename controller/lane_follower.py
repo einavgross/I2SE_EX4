@@ -101,6 +101,8 @@ class LaneFollower:
                  topology_max_wrong=None, fold_max_deg_per_cm=None, fit_huber_cm=None,
                  fit_for_control=False, kappa_max_per_cm=None, max_shift_cm=None, shift_max_age_s=0.3,
                  local_dark_ratio=None, local_bg_cm=4.0,
+                 link_sharp_deg=None, link_sharp_cm=9.0, link_sharp_area_cm2=1.6,
+                 shift_near_cm=None,
                  # curvature-aware control (real car; see controller/tuning.py CONTROL)
                  kappa_tau_s=None, kappa_jump_per_cm=math.inf, limits_kappa_jump_per_cm=None,
                  delta_u_max=None, k_kappa=None, pursuit_min_l_cm=1.0,
@@ -148,6 +150,8 @@ class LaneFollower:
         self.fit_huber, self.fit_for_control = fit_huber_cm, fit_for_control
         self.kappa_max, self.max_shift, self.shift_max_age = kappa_max_per_cm, max_shift_cm, shift_max_age_s
         self.local_dark, self.local_bg = local_dark_ratio, local_bg_cm
+        self.link_sharp, self.link_sharp_cm, self.link_sharp_area = link_sharp_deg, link_sharp_cm, link_sharp_area_cm2
+        self.shift_near = shift_near_cm
         self.kappa_tau, self.kappa_jump = kappa_tau_s, kappa_jump_per_cm
         self.limits_kappa_jump = kappa_jump_per_cm if limits_kappa_jump_per_cm is None else limits_kappa_jump_per_cm
         self.delta_u_max, self.k_kappa = delta_u_max, k_kappa
@@ -336,11 +340,24 @@ class LaneFollower:
             else:
                 u = dashes[i] / (dist[i] + 1e-9)        # lone dash: away from the car
         cos_max = math.cos(math.radians(self.link_turn))
+        # A sharp corner: when no dash continues a line of 2+ dashes, the next one may turn
+        # more, if it is close and a full-size dash (pieces of a solid line are smaller).
+        sharp = None
+        if self.link_sharp is not None:
+            areas = getattr(self, "dash_areas", None)
+            big = (np.asarray(areas) >= self.link_sharp_area if areas is not None and
+                   len(areas) == len(dashes) else np.zeros(len(dashes), bool))
+            sharp = (big, math.cos(math.radians(self.link_sharp)))
         while True:
             v = dashes - path[-1]
             L = np.hypot(v[:, 0], v[:, 1])
             cosang = (v @ u) / np.maximum(L, 1e-9)
             ok = (L >= self.link[0]) & (L <= self.link[1]) & (cosang >= cos_max)
+            ok[list(used)] = False
+            if sharp is not None and not ok.any() and len(path) >= 2:   # only when the line
+                # would end here, and its direction is known (2+ dashes)
+                ok = (sharp[0] & (L >= self.link[0]) & (L <= self.link_sharp_cm) &
+                      (cosang >= sharp[1]))
             ok[list(used)] = False
             if not ok.any():
                 break
@@ -428,7 +445,10 @@ class LaneFollower:
         if (self.max_shift is not None and self._prev_fit is not None
                 and self._fit_age <= self.shift_max_age):
             prev = self._to_car(self._prev_fit)         # moved with the car since then
-            off, alongside = self._side_distance(fit, prev)
+            # Only the part near the car: a jump to another line moves all of it, while a
+            # corner that has just come into view only bends away further on.
+            near = fit if self.shift_near is None else fit[:max(2, int(self.shift_near) + 1)]
+            off, alongside = self._side_distance(near, prev)
             if alongside.any() and np.percentile(np.abs(off[alongside]), 90) > self.max_shift:
                 self.rejected = "jumped"
                 return None
