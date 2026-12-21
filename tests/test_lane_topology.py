@@ -70,3 +70,25 @@ def test_simulator_defaults_are_off():
     ctl = LaneFollower(fps=P.VIDEO_FPS)
     assert ctl.fit_huber is None and ctl.fold_max is None and ctl.topology_max_wrong is None
     assert ctl._sane_line(_arc(5.0, n=6, step=3.0)) is not None
+
+
+def test_faint_far_dashes_are_found():
+    """Far dashes on a bright, low-contrast part of the mat (race 2026-12-21 22:32)."""
+    from tests.test_car import _realistic_sim
+    s = _realistic_sim()
+    frame = s.reset()
+    for _ in range(10):
+        frame, _ = s.step(50, 20)
+    faded = frame.astype(float)
+    top = slice(0, int(frame.shape[0] * 0.62))          # the far part of the view
+    faded[top] = 255 - (255 - faded[top]) * 0.45
+    faded = faded.clip(0, 255).astype(np.uint8)
+    ctl = _ctl()
+    ctl.local_dark = None
+    seen = ctl.find_dashes(frame)
+    old = ctl.find_dashes(faded)
+    ctl.local_dark = 0.8
+    new = ctl.find_dashes(faded)
+    assert old[:, 0].max() < 35 <= new[:, 0].max()    # the far dashes come back
+    for d in seen:                                       # ...at the real dashes
+        assert np.hypot(*(new - d).T).min() < 1.0

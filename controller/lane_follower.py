@@ -98,6 +98,7 @@ class LaneFollower:
                  # lane topology and robust fitting (real car; see controller/tuning.py)
                  topology_max_wrong=None, fold_max_deg_per_cm=None, fit_huber_cm=None,
                  fit_for_control=False, kappa_max_per_cm=None, max_shift_cm=None, shift_max_age_s=0.3,
+                 local_dark_ratio=None, local_bg_cm=4.0,
                  # curvature-aware control (real car; see controller/tuning.py CONTROL)
                  kappa_tau_s=None, kappa_jump_per_cm=math.inf, limits_kappa_jump_per_cm=None,
                  delta_u_max=None, k_kappa=None, pursuit_min_l_cm=1.0,
@@ -140,6 +141,7 @@ class LaneFollower:
         self.topology_max_wrong, self.fold_max = topology_max_wrong, fold_max_deg_per_cm
         self.fit_huber, self.fit_for_control = fit_huber_cm, fit_for_control
         self.kappa_max, self.max_shift, self.shift_max_age = kappa_max_per_cm, max_shift_cm, shift_max_age_s
+        self.local_dark, self.local_bg = local_dark_ratio, local_bg_cm
         self.kappa_tau, self.kappa_jump = kappa_tau_s, kappa_jump_per_cm
         self.limits_kappa_jump = kappa_jump_per_cm if limits_kappa_jump_per_cm is None else limits_kappa_jump_per_cm
         self.delta_u_max, self.k_kappa = delta_u_max, k_kappa
@@ -213,6 +215,14 @@ class LaneFollower:
         return g[:, :2] / g[:, 2:3]
 
     # ------------------------------------------------------------- perception
+    def _local_background(self, bev, white):
+        """The mat's brightness around each pixel, without the lines on it: a closing wider
+        than a line, then a blur. Outside the camera's view counts as mat, not as black."""
+        k = max(3, int(round(self.local_bg * self.s)) | 1)
+        img = np.where(self.visible, bev, white).astype(np.float32)
+        ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        return cv2.blur(cv2.morphologyEx(img, cv2.MORPH_CLOSE, ker), (k, k))
+
     def find_dashes(self, frame):
         """Centers (fwd, right) in cm of the dash-shaped dark blobs in the frame."""
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
@@ -220,11 +230,43 @@ class LaneFollower:
         seen = bev[self.visible]
         white = float(np.percentile(seen[::7], 90)) if seen.size else 255.0
         dark = ((bev < self.dark_ratio * white) & self.visible).astype(np.uint8)
+        found = self._dash_blobs(dark, limits=True)
+        if found is None:
+            return np.empty((0, 2))
+        c, areas, cut_ok = found
+        if self.local_dark is not None:
+            # Faint dashes (far, blurred, on a bright part of the mat): darker than the mat
+            # around them, though not darker than the global threshold. Found in their own
+            # mask and only added, so they never merge with the dashes and lines above.
+            faint = ((bev < self.local_dark * self._local_background(bev, white)) &
+                     self.visible).astype(np.uint8)
+            more = self._dash_blobs(faint, limits=False)
+            if more is not None and more[2].any():
+                mc, ma = more[0][more[2]], more[1][more[2]]
+                if len(c):
+                    gap = np.hypot(mc[:, None, 0] - c[None, :, 0], mc[:, None, 1] - c[None, :, 1]).min(1)
+                    new = gap > self.local_bg * self.s
+                    mc, ma = mc[new], ma[new]
+                c, areas = np.vstack([c, mc]), np.concatenate([areas, ma])
+                cut_ok = np.concatenate([cut_ok, np.ones(len(mc), bool)])
+        self.partial = not cut_ok.any()                 # only cut-off dashes in view
+        if not self.partial:
+            # Fallback (car far off the line): dash-sized blobs at the edge of the view.
+            # They might be cut-off pieces of a solid line, so they are used only when no
+            # complete dash is visible - enough to steer back until real dashes appear.
+            c, areas = c[cut_ok], areas[cut_ok]
+        self.dash_areas = areas                         # cm^2, same order as the dashes
+        return self._bev_to_ground(c[:, 0], c[:, 1])
 
+    def _dash_blobs(self, dark, limits):
+        """Dash-sized blobs of a dark mask: BEV centers, areas (cm^2) and whether each is
+        whole (does not touch the view edge). With limits, also keeps the long thin blobs
+        (the solid limit lines) for find_limits. None when the mask is empty."""
         n, labels, stats, cents = cv2.connectedComponentsWithStats(dark, connectivity=8)
         if n <= 1:
-            self._edge_ids = None
-            return np.empty((0, 2))
+            if limits:
+                self._edge_ids = None
+            return None
         cut = np.zeros(n, bool)
         cut[np.unique(labels[self.edge_zone & (dark > 0)])] = True   # touches view edge
         s, s2 = self.s, self.s ** 2
@@ -236,20 +278,12 @@ class LaneFollower:
                      (width <= self.dash_w) & (area >= self.dash_area[0]) &
                      (area <= self.dash_area[1]))
         dash_like[0] = False                            # label 0 = background
-        # Solid limit lines (only used to search for the lane): long, thin blobs.
-        line_like = (length >= self.edge_min_len) & (width <= self.dash_w)
-        line_like[0] = False
-        self._labels, self._edge_ids = labels, np.flatnonzero(line_like)
-        ok = dash_like & ~cut
-        self.partial = not ok.any()                     # only cut-off dashes in view
-        if self.partial:
-            # Fallback (car far off the line): dash-sized blobs at the edge of the view.
-            # They might be cut-off pieces of a solid line, so they are used only when no
-            # complete dash is visible - enough to steer back until real dashes appear.
-            ok = dash_like
-        c = cents[ok]
-        self.dash_areas = area[ok]                      # cm^2, same order as the dashes
-        return self._bev_to_ground(c[:, 0], c[:, 1])
+        if limits:
+            # Solid limit lines (only used to search for the lane): long, thin blobs.
+            line_like = (length >= self.edge_min_len) & (width <= self.dash_w)
+            line_like[0] = False
+            self._labels, self._edge_ids = labels, np.flatnonzero(line_like)
+        return cents[dash_like], area[dash_like], ~cut[dash_like]
 
     def chain(self, dashes):
         """Link dashes into the middle line, starting next to the car."""

@@ -291,6 +291,7 @@ Replaying that race, the car no longer follows the limit line or the floor. It d
 | Folded lines | A line whose heading turns more than 8° per cm in total (zigzag, folded back) is rejected. Good lines in the races: 99 % under 4.7°/cm. |
 | Robust fit | The dashed line is fitted with a degree-2 curve along its length, with the Huber loss, so one dash off the line barely moves it. The car steers by the fitted curve, only over the dashes seen (no extrapolation). |
 | Curvature bound | A fitted line sharper than a 8 cm radius is not the lane: the car turns no tighter than ~10 cm. Good lines: 99 % under 0.09 /cm. |
+| Faint dashes | Far, blurred dashes on a bright part of the mat are not dark enough for the global threshold, and the line was lost just before a sharp corner. Blobs darker than 80 % of the mat around them (4 cm) are added as extra dashes, in their own mask, so they never merge with the other dashes or lines. |
 | Jump | A line more than 8 cm from the last accepted one (moved with the car's estimated motion, checked for 0.15 s) is a jump to another line, and is rejected. Comparing without the car's motion rejected real lines at speed. |
 
 Replaying four races, the frames at full lock dropped by 40–50 % and the wheel jerk rose by about 10 %. In the simulator (both tracks, 20–30 %, three starts) it drives the same laps, with no line crossed. Using the fit only for the checks, while steering by the raw dashes, made the car leave the tight track at 30 %. The checks are in `tests/test_lane_topology.py`.

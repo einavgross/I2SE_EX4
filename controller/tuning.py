@@ -29,6 +29,12 @@ PERCEPTION = dict(
     # line is younger than max_age (an old reference would reject the real line).
     max_shift_cm=8.0,
     shift_max_age_s=0.15,
+    # Faint dashes: a dash is dark compared with the whole view (dark_ratio of the bright
+    # mat). Far, blurred dashes on a bright part of the mat are not, and the line was lost
+    # just before a sharp corner (race 2026-12-21 22:32). Also count blobs darker than
+    # this share of the mat around them (local_bg_cm wide). Only added as extra dashes.
+    local_dark_ratio=0.8,
+    local_bg_cm=4.0,
 )
 
 
