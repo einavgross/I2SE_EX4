@@ -59,6 +59,8 @@ import numpy as np
 from sim.camera import CameraParams, FPVCamera
 from sim.car import CarParams
 
+from controller.lane_state import LaneKalman, measure_line
+
 YELLOW = (0, 255, 255)  # BGR
 LEFT_COLOR = (255, 120, 40)    # BGR (blue) - left limit
 RIGHT_COLOR = (60, 60, 255)    # BGR (red) - right limit
@@ -102,7 +104,11 @@ class LaneFollower:
                  # curvature-aware control (real car; see controller/tuning.py CONTROL)
                  kappa_tau_s=None, kappa_jump_per_cm=math.inf, limits_kappa_jump_per_cm=None,
                  delta_u_max=None, k_kappa=None, pursuit_min_l_cm=1.0,
-                 pursuit_max_l_cm=math.inf):
+                 pursuit_max_l_cm=math.inf,
+                 # covariance-gated hold when the line is lost (real car; tuning.py STATE)
+                 p_max=None, p_max_frames=3, tau_track=None, track_near_cm=25.0, blend_s=0.0,
+                 kf_q=(5.0, 100.0), kf_q_lost=(20.0, 150.0), kf_r=(2.0, 25.0), kf_gate=16.0,
+                 kf_r_low_conf=3.0, kf_r_limits=4.0, log_events=False):
         cam = replace(camera or CameraParams(), noise_std=0, blur=0)
         self.car = car or CarParams()        # nominal car model, for dead reckoning only
         self.hold_s, self.search_speed, self.search_kp = hold_s, search_speed, search_kp
@@ -146,6 +152,10 @@ class LaneFollower:
         self.limits_kappa_jump = kappa_jump_per_cm if limits_kappa_jump_per_cm is None else limits_kappa_jump_per_cm
         self.delta_u_max, self.k_kappa = delta_u_max, k_kappa
         self.pursuit_min_l, self.pursuit_max_l = pursuit_min_l_cm, pursuit_max_l_cm
+        self.p_max, self.p_max_frames, self.tau_track = p_max, p_max_frames, tau_track
+        self.track_near, self.blend_s = track_near_cm, blend_s
+        self.kf_r_low_conf, self.kf_r_limits, self.log_events = kf_r_low_conf, kf_r_limits, log_events
+        self.kf = LaneKalman(kf_q, kf_q_lost, kf_r, kf_gate)
 
         # Bird's-eye pixel (col, row) -> ground (fwd, right). Row 0 = far, col 0 = left.
         s = self.s
@@ -185,6 +195,12 @@ class LaneFollower:
         self.rejected = None                          # why the last line was not followed
         self._recent = deque()                        # (time, wheel) while following
         self._clock = 0.0
+        self.kf.reset()                               # step 3: held estimate of the line
+        self.reason = None                            # why the line is not followed
+        self._p_over = 0                              # frames with trace(P) > p_max
+        self._blend = None                            # (wheel when re-found, time since)
+        self._frame = None
+        self.held = None                              # the held line while LOST (drawn)
         self.resume()
 
     def resume(self):
@@ -611,23 +627,85 @@ class LaneFollower:
 
     # ---------------------------------------------------------------- control
     def __call__(self, frame):
+        self._frame = frame
+        self.held = None
         found, wrong_way, turned = self._observe(frame)
+        kf = self.p_max is not None
+        if kf:                                          # the line moves as the car drives
+            v, yaw = self._car_motion()
+            self.kf.predict(v, yaw, self.dt, lost=not found)
         if self.uturn is not None or (found and wrong_way):
             wheel, speed = self._turn_around(found, wrong_way)
         elif found:
             if not self.state.startswith("FOLLOW"):     # just re-found the line
                 if self.lost_time > self.hold_s:        # lost for long: start the filter afresh
                     self.angle_f = self.kappa_f = None
+                if kf and self.blend_s > 0 and self.state != "TURNING AROUND":
+                    self._blend = [self.wheel, 0.0]     # from the held wheel, smoothly
                 self.resume()
+            self._set_reason(None)
+            if kf and (z := measure_line(self.path)) is not None:
+                low = self.path_dashes is not None and len(self.path_dashes) <= 2
+                self.kf.update(z, self.kf_r_low_conf if low else 1.0)
             wheel, speed = self._follow()
         elif (center := self._trusted_limits()) is not None:   # dashes missing for a moment
             self.path = center
+            if kf and (z := measure_line(center)) is not None:
+                self.kf.update(z, self.kf_r_limits)
             wheel, speed = self._follow("FOLLOW LIMITS")
+        elif kf and not self.search_enabled:
+            wheel, speed = self._hold_state()
         else:
             wheel, speed = self._search(turned)
         self.wheel, self.speed = wheel, speed
         self.last_cmd = (wheel, speed)
         return wheel, speed
+
+    def _car_motion(self):
+        """Speed (cm/s) and yaw rate (deg/s, + = right) of the command sent last frame."""
+        p, (wheel, speed) = self.car, self.last_cmd
+        steer = math.radians((wheel - 50) / 50 * p.max_steer_deg)
+        v = 0.0 if speed < p.speed_deadband else \
+            (speed - p.speed_deadband) / (100 - p.speed_deadband) * p.max_speed_cms
+        return v, math.degrees(v / p.wheelbase_cm * math.tan(steer))
+
+    def _track_cover(self):
+        """Share of the view near the car (track_near cm) that is the pink mat."""
+        if self._frame is None or self.mat_hsv is None or self._frame.ndim != 3:
+            return 1.0
+        if not hasattr(self, "_near_view"):
+            fwd = self.far - (np.arange(self.bev_size[1]) + 0.5) / self.s
+            self._near_view = (fwd < self.track_near)[:, None] & self.visible
+        return float(self._mat_mask(self._frame)[self._near_view].mean())
+
+    def _set_reason(self, reason):
+        if reason != self.reason and self.log_events:
+            print(f"[lane] {self.state if reason else 'FOLLOW'}: {reason or 'line found'}"
+                  + (f" (trace P {self.kf.trace:.0f})" if reason else ""))
+        self.reason = reason
+
+    def _hold_state(self):
+        """The line is not seen: keep driving along the Kalman filter's held line, and stop
+        only when it has become too unsure (trace(P) > p_max for p_max_frames frames) or the
+        car is off the mat (less than tau_track of the view near the car is pink)."""
+        self.lost_time += self.dt
+        self._blend = None
+        self._p_over = self._p_over + 1 if self.kf.trace > self.p_max else 0
+        off = self.tau_track is not None and self._track_cover() < self.tau_track
+        if off or self._p_over >= self.p_max_frames or self.kf.x is None:
+            self.state = "LOST - STOPPED"
+            self.target = None
+            self._set_reason("off_track" if off else "high_uncertainty")
+            return self.wheel, 0.0
+        # Not stopped: no dashed line in view at all, or a line that failed the checks.
+        lost = self.lost_time
+        self.state = "LOST"
+        self._set_reason("low_conf" if self.path_dashes is not None else "no_center")
+        self.path = self.held = self.kf.line(self.lookahead)
+        wheel, speed = self._follow("LOST")
+        self.path = None        # a guess: not a reference for finding the line next frame
+        self.lost_time = lost
+        return wheel, min(speed, self.search_speed)
 
     def _steer_to(self, target, speed):
         """Drive toward a point (fwd, right). Behind the car -> full lock (no reverse)."""
@@ -794,6 +872,12 @@ class LaneFollower:
         if self.delta_u_max is not None:                # slew-rate clamp: |u_t - u_t-1| <= max
             step = min(step, self.delta_u_max)
         self.wheel = float(np.clip(wheel, self.wheel - step, self.wheel + step))
+        if self._blend is not None:                     # re-found: blend from the held wheel
+            self._blend[1] += self.dt
+            b = min(1.0, self._blend[1] / self.blend_s)
+            self.wheel = self._blend[0] + b * (self.wheel - self._blend[0])
+            if b >= 1.0:
+                self._blend = None
         if self.hold_peak is not None:
             self._clock += self.dt
             self._recent.append((self._clock, self.wheel))
@@ -835,13 +919,18 @@ class LaneFollower:
             dots = self.path_dashes if self.path_dashes is not None and self.state == "FOLLOW" else self.path
             for p in self._ground_to_image(dots) * scale:
                 cv2.circle(img, (int(p[0]), int(p[1])), max(2, int(2 * scale)), YELLOW, -1)
+        if self.held is not None:                       # the Kalman filter's held line
+            pts = self._ground_to_image(self.held) * scale
+            cv2.polylines(img, [np.round(pts * 16).astype(np.int32)], False, ORANGE,
+                          max(2, int(3 * scale)), cv2.LINE_AA, 4)
         if self.target is not None and self.target[0] > self.near:   # in view only
             tx, ty = self._ground_to_image([self.target])[0] * scale
             color = YELLOW if self.state.startswith("FOLLOW") else ORANGE
             if -1000 < tx < 10000 and -1000 < ty < 10000:
                 cv2.circle(img, (int(tx), int(ty)), max(3, int(5 * scale)), color, 2, cv2.LINE_AA)
         if self.state != "FOLLOW":
-            cv2.putText(img, self.state, (int(8 * scale), int(20 * scale)),
+            label = self.state if self.reason is None else f"{self.state}: {self.reason}"
+            cv2.putText(img, label, (int(8 * scale), int(20 * scale)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45 * scale, ORANGE, max(1, int(scale)), cv2.LINE_AA)
         if draw_text:
             draw_controls(img, self.wheel, self.speed)

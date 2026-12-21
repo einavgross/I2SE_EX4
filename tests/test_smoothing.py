@@ -88,6 +88,7 @@ def test_speed_changes_at_most_20_per_second():
 
 def test_line_lost_in_a_turn_keeps_turning_then_stops():
     ctl = _ctl()
+    ctl.p_max = None                                    # the hold before step 3 (Kalman)
     blank = np.full((360, 640, 3), 128, np.uint8)
     for _ in range(10):
         wheel, speed = _drive(ctl, _line(25))

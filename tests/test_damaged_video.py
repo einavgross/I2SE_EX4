@@ -88,6 +88,7 @@ def _follow(ctl, angle):
 
 def test_line_lost_after_a_misread_keeps_the_hardest_recent_turn():
     ctl = _ctl()
+    ctl.p_max = None                                    # the hold before step 3 (Kalman)
     blank = np.full((360, 640, 3), 128, np.uint8)
     for _ in range(10):
         _follow(ctl, -30)                               # turning left

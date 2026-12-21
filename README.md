@@ -307,6 +307,18 @@ Replaying four races, the frames at full lock dropped by 40–50 % and the wheel
 
 Replaying four races, the wheel jerk dropped by 7–24 % compared with step 1. In the simulator (both tracks, 20–30 %, three starts), no line is crossed. A longer EMA (0.05 s) made the simulator swing at 30 %. The tests are in `tests/test_curvature_control.py`.
 
+**When the line is lost: a held estimate, then a safe stop.** The constants are in [controller/tuning.py](controller/tuning.py) (`STATE`), and the filter is in [controller/lane_state.py](controller/lane_state.py).
+
+| Part | What it does |
+|---|---|
+| Kalman filter | Tracks where the line is, 12 cm ahead of the rear axle: its sideways offset e_y and its heading e_psi. Each frame it is predicted from the steering and speed sent and the line's last curvature, then corrected by the fitted line. A measurement far from the estimate (more than 4 sigma) is ignored for up to 2 frames. |
+| Hold | With no line in view, the car keeps driving along the filter's held line (drawn in orange). Its uncertainty, trace(P), grows each frame. |
+| Stop | `LOST - STOPPED` (Speed 0) when trace(P) > 150 for 3 frames in a row, about 1 s after the loss (`high_uncertainty`), or at once when less than 30 % of the view near the car is the pink mat (`off_track`). On the mat that share is 64 % or more; off it, 0 %. |
+| Re-acquire | The wheel moves from the held value to the new one over 0.2 s, on top of the slew limits. |
+| Reason | The reason is shown on the overlay (`LOST: no_center`, `LOST: low_conf`, `LOST - STOPPED: high_uncertainty` / `off_track`) and printed on the console when it changes. `no_center`: no dashed line in view. `low_conf`: a line was found but failed the checks. |
+
+Replaying six races, the wheel jerk dropped on five of them and the frames at full lock on five. In the simulator (both tracks, 20–30 %, three starts), no line is crossed. Measuring the line at the rear axle instead of 12 cm ahead made the simulator cross lines: a line seen at a steep angle, extended back to the axle, gave offsets of 45 cm. The tests are in `tests/test_lane_state.py`.
+
 **Race time and laps.** The race time is shown at the top right of the window and in `overlay.mp4`, with the number of laps, the current lap time, and the last and best lap times. It starts with `TAB` (each `TAB` is a new race), or when driving by hand, with the first move. It stops when the race ends. The car has no map, so a lap is counted by pressing `L` as it crosses the start line.
 
 **Races are saved.** Every race, from `TAB` until autonomous mode ends (`TAB`, an arrow key, `SPACE`, lost video or `ESC`), is saved to `races/<date_time>/`:

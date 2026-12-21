@@ -65,3 +65,37 @@ CONTROL = dict(
     # simulator left the track at 30 %).
     k_kappa=10.0,
 )
+
+
+# --------------------------------------------------------------------------------------
+# Step 3 - covariance-gated state hold and safe LOST recovery
+# --------------------------------------------------------------------------------------
+STATE = dict(
+    # A Kalman filter keeps where the line is: e_y (cm, sideways) and e_psi (deg, its
+    # heading), both 12 cm ahead of the rear axle (where the camera sees it well), predicted from the steering and speed sent and the line's
+    # last curvature. While the line is lost the car keeps driving along this held line.
+    # Process noise per second while the line is seen / lost (cm^2/s, deg^2/s): the
+    # larger the lost value, the sooner the car gives up.
+    kf_q=(5.0, 100.0),
+    kf_q_lost=(20.0, 150.0),
+    # Measurement noise of the fitted line (cm^2, deg^2), times kf_r_low_conf for a
+    # line of only 2 dashes and kf_r_limits for the lane middle found from the solid lines.
+    # A measurement more than kf_gate (squared sigmas) from the estimate is ignored, up to
+    # 2 frames in a row (a misread); the 3rd restarts the filter from the measurement.
+    kf_r=(2.0, 25.0),
+    kf_gate=16.0,
+    kf_r_low_conf=3.0,
+    kf_r_limits=4.0,
+    # Stop (LOST - STOPPED, Speed 0) when trace(P) > p_max for p_max_frames frames in a
+    # row (high_uncertainty): about 1 s after the line was lost.
+    p_max=150.0,
+    p_max_frames=3,
+    # ...or at once when less than tau_track of the view within track_near_cm of the car
+    # is the pink mat (off_track). On the mat: 64 % or more; off it: 0 %.
+    tau_track=0.3,
+    track_near_cm=25.0,
+    # When the line is found again, the wheel moves from the held value to the new one
+    # over this time (s), on top of the slew-rate limits.
+    blend_s=0.2,
+    log_events=True,                 # print every LOST reason change on the console
+)
