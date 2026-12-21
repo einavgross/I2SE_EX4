@@ -225,6 +225,8 @@ You can also start the program first and connect the Wi-Fi later. To practise wi
 | `←` / `→` | Steer. The wheel springs back to center. |
 | `1` … `9`, `0` | Speed limit 10 % … 90 %, 100 % (starts at 20 %). Also the autonomous speed. If the car does not move at 20 %, press `3`. |
 | `,` / `.` | Steering trim, if the car does not drive straight |
+| `L` | Lap: press as the car crosses the start line. Counts the laps and the lap times. Works with any keyboard language. |
+| `BACKSPACE` | Race time and laps back to 0 |
 | `SPACE` | Emergency stop on/off. The speed goes back to 0. |
 | `ESC` | Quit (stops the car) |
 
@@ -234,7 +236,7 @@ The car is also told to stop, and the speed goes back to 0, when the window lose
 - the **dashed middle line**, drawn in **yellow**: the line it follows;
 - the **left limit** (blue) and the **right limit** (red): the solid lines. Each is placed left or right by its distance from the dashed line, about half a lane, measured at right angles to the line. The lane width is learned while driving.
 
-It follows the dashed line only when at least 2 dashes are linked (a lone dark blob is often noise), and the wheel turns at most 300 %/s. If the dashes disappear for a moment (blur, glare, a worn dash), it keeps the car half a lane in from the limits (`FOLLOW LIMITS`, up to 1.5 s). If the line is lost for more than 0.3 s it **stops** (`LOST - STOPPED`) and continues by itself when the line is seen again. It does not search on the real car: searching relies on dead reckoning from the commands, which is wrong for the real car. In curves it slows to 80 % of the speed limit.
+It follows the dashed line only when at least 2 dashes are linked (a lone dark blob is often noise), and the wheel turns at most 300 %/s. If the dashes disappear for a moment (blur, glare, a worn dash), it keeps the car half a lane in from the limits (`FOLLOW LIMITS`, up to 1.5 s). If the line is lost for more than 0.8 s it **stops** (`LOST - STOPPED`) and continues by itself when the line is seen again. It does not search on the real car: searching relies on dead reckoning from the commands, which is wrong for the real car. In curves it slows to 80 % of the speed limit.
 
 The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top of [run_car.py](run_car.py)) were measured on the races of 2026-12-16 (pink mat): camera tilt -1.5°, dashes every 4–8 cm, lane ~18 cm.
 
@@ -248,6 +250,41 @@ The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top 
 | Camera tilt calibrated on the recorded videos (+1.6°); the live camera points higher. | Tilt -1.5°, measured from the races (lane limits parallel). |
 | 30 % was ~30–45 cm/s (up to 60): too fast for the low camera and the video delay; it crossed the mat in 2 s. | Starts at 20 %, 80 % of that in curves. |
 
+**Smoother steering, same speed in turns** (from the races of 2026-12-16 20:44, the best so far, and 2026-12-20). The wheel jerks came from three places: a misread dash or limit moving the target by 20–50° in one frame, `FOLLOW LIMITS` taking one limit for the other (the target flipped from +49° to -38°), and the derivative term amplifying dash noise. Most stops came at full right lock: in a tight turn the line leaves the view for a moment. Instead of slowing the wheel or the car (which made the turns too slow), the target is filtered:
+
+| Setting (`LIVE_CONTROLLER`) | What it does |
+|---|---|
+| `target_jump_deg=8`, `limits_jump_deg=4` | The target angle moves at most 8° per frame (4° on the limits). A misread is absorbed; a real curve passes in a few frames. |
+| `limits_max_dev_deg=15` | A limits target more than 15° from where the car is steering is not trusted. |
+| `d_tau_s=0.1` | The derivative term is low-passed. |
+| `speed_rate=20` | The speed changes at most 20 %/s (still 80 % of the limit in curves). |
+| `hold_s=0.8` | Line lost: keep the last wheel for 0.8 s (was 0.3 s) before stopping. |
+
+Replaying three races, the wheel jerk dropped by 40 %, wheel jumps over 10 % per frame by 50–60 %, and full-lock frames by up to half, at the same speed. In the simulator (20 fps, 0.25 s delay, a normal and a tighter track, 20–30 %) it drives the same laps as before, with no line crossed. Time filtering of the target was tried and dropped: its lag made the car leave a tight track at 30 %. The checks are in `tests/test_smoothing.py`.
+
+**Damaged video.** In the race of 2026-12-21 14:46 the car left the track in a left turn that it drove perfectly 15 s later. A video frame was lost on the Wi-Fi. H.264 builds each frame on the ones before it, so the next 0.4 s of pictures were smeared: shifted blocks, whose edges the follower read as dashes. They pulled the wheel from 12 % back to 33 % in the middle of the turn. When the clean picture came back, the line was out of view, and the car held the straightened wheel for 0.8 s and drove over the outer line. Three defences:
+
+| Where | What it does |
+|---|---|
+| Receiver (`DamageGate` in [car/protocol.py](car/protocol.py)) | After a lost or incomplete frame, or a decoder error, the pictures are decoded but not shown to the controller until the next keyframe (one a second on the car). The car keeps its last command meanwhile. After 1.2 s without a keyframe the pictures are let through anyway. The status line counts the pictures held back. |
+| Lost hold (`hold_peak_s=0.3`) | When the line has been lost for more than 0.1 s, the car keeps the hardest turn of the last 0.3 s on the side it is turning, not the last wheel. A misread just before the loss cannot straighten it in a turn. |
+| Dash chain (`fan_back_cm=1.0`) | A chain of dashes that comes back toward the car by more than 1 cm is not the lane line, and is not followed. In that race the block edges made such chains. |
+
+Allowing longer dashes (10 cm instead of 8) was also tried: the dashes seen across the view in that turn measure 8–10 cm. It was dropped: those dashes were also too far ahead to start a line, and on the other races it doubled the frames at full lock. The checks are in `tests/test_damaged_video.py`.
+
+**Where the dashed line can be.** In the race of 2026-12-21 20:36 (new track), the car lost the dashed line in the middle of a left turn. It then followed two small pieces of the outer limit line, which ran across in front of it, drove straight off the mat, and then followed lines on the floor. The car always follows the dashed middle line, and it now looks for it only where it can be:
+
+| Setting (`LIVE_CONTROLLER`) | What it does |
+|---|---|
+| `start_max_right_cm=18` | While the line is being followed (seen in the last second), its first dash must be within 18 cm of the car's axis. 12 cm was tried: it lost real lines in turns. |
+| `dash_max_right_cm=25` | While following, dashes more than 25 cm to the side are ignored (other loops of the track). At the start, or after the line was lost for more than a second, the whole width is searched: a car put down at an angle sees the line far to the side, and would otherwise never start. |
+| `mat_hsv` | Dashes count only on the pink mat. Lines and seams on the floor beyond the track are ignored. |
+| `cross_max_deg=60` | A line of only 2 small dashes (under 1.6 cm²) running more than 60° across the car is a solid line broken into pieces, and is not followed. The pieces in that race were ~1 cm² and ran at 76–90°. Real dashes in a hairpin are larger, or there are 3 or more of them. |
+
+Replaying that race, the car no longer follows the limit line or the floor. It drives between the limits and keeps the turn when the line is lost. On the other races the wheel jerk is unchanged or lower, and the car now stops in the frames where no mat is in view, instead of following marks on the floor. In the simulator (both tracks, 20–30 %, three starts) it drives the same laps, with no line crossed. The checks are in `tests/test_dash_rules.py`.
+
+**Race time and laps.** The race time is shown at the top right of the window and in `overlay.mp4`, with the number of laps, the current lap time, and the last and best lap times. It starts with `TAB` (each `TAB` is a new race), or when driving by hand, with the first move. It stops when the race ends. The car has no map, so a lap is counted by pressing `L` as it crosses the start line.
+
 **Races are saved.** Every race, from `TAB` until autonomous mode ends (`TAB`, an arrow key, `SPACE`, lost video or `ESC`), is saved to `races/<date_time>/`:
 
 | File | Content |
@@ -255,6 +292,7 @@ The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top 
 | `original.mp4` | the camera video |
 | `overlay.mp4` | the same with the lane lines and the Wheel % / Speed % sent |
 | `commands.csv` | `time, frame, wheel, speed`, one row per camera frame |
+| `laps.csv` | `lap, lap_time, total_time`, if laps were counted with `L` |
 
 `--demo` races are not saved (it is not the real car). `races/` is not uploaded to git (videos are large); copy the races you want to keep or hand in.
 

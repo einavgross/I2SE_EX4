@@ -79,6 +79,61 @@ class FrameAssembler:
         return bytes(self.buf) if self.done else None
 
 
+def is_keyframe(frame, codec="h264"):
+    """True if the compressed frame can be decoded on its own (H.264 SPS / IDR,
+    H.265 VPS / SPS / IDR): it repairs the picture after a lost frame."""
+    i = frame.find(b"\x00\x00\x01")
+    while 0 <= i < len(frame) - 3:
+        nal = frame[i + 3]
+        if codec == "hevc":
+            if (nal >> 1) & 0x3F in (19, 20, 32, 33):           # H.265 IDR / VPS / SPS
+                return True
+        elif nal & 0x1F in (5, 7):                              # H.264 IDR slice / SPS
+            return True
+        i = frame.find(b"\x00\x00\x01", i + 3)
+    return False
+
+
+class DamageGate:
+    """Holds back damaged pictures. Each H.264 frame is built on the ones before it, so
+    after a lost frame (or a decoder error) every picture is smeared - shifted blocks,
+    which the lane follower can take for dashes - until the next keyframe (one a second
+    on the car). Those pictures are not shown to the controller, so the car keeps its
+    last command. After `max_wait_s` without a keyframe they are let through anyway."""
+
+    def __init__(self, max_wait_s=1.2):
+        self.max_wait = max_wait_s
+        self.last_no, self.dropped = None, 0
+        self.since = None               # when the damage started; None = the picture is clean
+        self.held = 0                   # pictures held back so far
+
+    @property
+    def damaged(self):
+        return self.since is not None
+
+    def damage(self, now):
+        if self.since is None:
+            self.since = now
+
+    def frame(self, frame_no, dropped, key, now):
+        """A whole compressed frame arrived. True if its pictures may be shown."""
+        lost = (self.last_no is not None and frame_no != self.last_no + 1) or dropped > self.dropped
+        self.last_no, self.dropped = frame_no, dropped
+        if key:                         # decodable on its own: clean again
+            self.since = None
+            return True
+        if lost:
+            self.damage(now)
+        if self.since is not None and now - self.since > self.max_wait:
+            self.since = None           # no keyframe for too long: show what there is
+        return self.since is None
+
+    def picture(self, ok):
+        """Count a decoded picture; True if it may be shown."""
+        self.held += not ok
+        return ok
+
+
 def split_frame(frame, frame_no, piece_size=1440):
     """What the car does: cut a compressed frame into UDP packets (for the fake car)."""
     pieces = [frame[i:i + piece_size] for i in range(0, len(frame), piece_size)]
