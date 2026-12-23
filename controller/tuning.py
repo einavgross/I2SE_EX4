@@ -47,6 +47,12 @@ PERCEPTION = dict(
     # this share of the mat around them (local_bg_cm wide). Only added as extra dashes.
     local_dark_ratio=0.8,
     local_bg_cm=4.0,
+    # While tracking, a line that starts across_start_cm or further away and runs more
+    # than across_deg across the car is another part of the track, not this line (race
+    # 2026-12-23 21:22: lost in a corner, it followed such a line off the mat). In five
+    # good races only 0.24 % of the followed lines looked like that.
+    across_start_cm=28.0,
+    across_deg=60.0,
 )
 
 
@@ -69,6 +75,14 @@ CONTROL = dict(
     # straight ahead while the line runs off to the side, straightened the wheel mid-turn
     # (race 2026-12-23 19:48, a second track with sharper corners: 77 -> 52 %, off the mat).
     extend_short_line=True,
+    # Line memory: a line seen reaching line_memory_reach_cm past the look-ahead is kept
+    # (moved with the car's dead-reckoned motion) for line_memory_s. While only a short
+    # piece is seen that ends within line_memory_tol_cm of it, the piece is continued
+    # with it. A sharp corner is seen ~35 cm ahead and then leaves the narrow view
+    # (races 2026-12-23 19:48, 20:01: the short piece alone steered straight on).
+    line_memory_s=0.5,
+    line_memory_reach_cm=8.0,
+    line_memory_tol_cm=4.0,
     # One frame may change kappa at most this much (1/cm): only outliers are cut. A sharp
     # corner moves kappa ~0.02-0.03 per frame and must pass (the old 8 deg/frame clamp on
     # the angle cost 2-3 frames at the corner of race 2026-12-21 21:49).

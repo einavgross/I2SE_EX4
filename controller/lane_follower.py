@@ -107,6 +107,8 @@ class LaneFollower:
                  kappa_tau_s=None, kappa_jump_per_cm=math.inf, limits_kappa_jump_per_cm=None,
                  delta_u_max=None, k_kappa=None, pursuit_min_l_cm=1.0,
                  pursuit_max_l_cm=math.inf, extend_short_line=False,
+                 line_memory_s=None, line_memory_reach_cm=8.0, line_memory_tol_cm=4.0,
+                 across_start_cm=None, across_deg=60.0,
                  # covariance-gated hold when the line is lost (real car; tuning.py STATE)
                  p_max=None, p_max_frames=3, tau_track=None, track_near_cm=25.0, blend_s=0.0,
                  kf_q=(5.0, 100.0), kf_q_lost=(20.0, 150.0), kf_r=(2.0, 25.0), kf_gate=16.0,
@@ -162,6 +164,9 @@ class LaneFollower:
         self.delta_u_max, self.k_kappa = delta_u_max, k_kappa
         self.pursuit_min_l, self.pursuit_max_l = pursuit_min_l_cm, pursuit_max_l_cm
         self.extend_short_line = extend_short_line
+        self.line_memory, self.line_memory_reach, self.line_memory_tol = \
+            line_memory_s, line_memory_reach_cm, line_memory_tol_cm
+        self.across_start, self.across_deg = across_start_cm, across_deg
         self.p_max, self.p_max_frames, self.tau_track = p_max, p_max_frames, tau_track
         self.track_near, self.blend_s = track_near_cm, blend_s
         self.kf_r_low_conf, self.kf_r_limits, self.log_events = kf_r_low_conf, kf_r_limits, log_events
@@ -207,6 +212,7 @@ class LaneFollower:
         self.path_dashes = None                       # the dash centers of the line (drawn)
         self.fit = None                               # robust fit of the line, every 1 cm
         self._prev_fit, self._fit_age = None, math.inf  # last accepted fit, odometry frame
+        self._mem, self._mem_age = None, math.inf     # last long line seen, odometry frame
         self.rejected = None                          # why the last line was not followed
         self._recent = deque()                        # (time, wheel) while following
         self._clock = 0.0
@@ -404,6 +410,13 @@ class LaneFollower:
         if self.path is not None and self.fan_back is not None:
             d = np.hypot(self.path_dashes[:, 0], self.path_dashes[:, 1])
             if np.any(d < np.maximum.accumulate(d) - self.fan_back):   # comes back to the car
+                self.path = None
+        if self.path is not None and self.across_start is not None and self._tracking:
+            pd = self.path_dashes                       # far off and across the car: another
+            d = pd[-1] - pd[0]                          # part of the track, not this line
+            if (math.hypot(*pd[0]) >= self.across_start and
+                    abs(math.degrees(math.atan2(d[1], d[0]))) >= self.across_deg):
+                self.rejected = "far_across"
                 self.path = None
         if self.path is not None and self.flip_max is not None:
             self.path = self._not_an_outlier(self.path)
@@ -701,6 +714,7 @@ class LaneFollower:
     def __call__(self, frame):
         self._frame = frame
         self.held = None
+        self._mem_age += self.dt
         found, wrong_way, turned = self._observe(frame)
         kf = self.p_max is not None
         if kf:                                          # the line moves as the car drives
@@ -922,6 +936,33 @@ class LaneFollower:
             fwd, right = pts[k]
         return float(fwd), float(right)
 
+    def _remembered(self, pts):
+        """Line memory for sharp corners: the line seen reaching well past the look-ahead
+        is remembered (odometry frame). While the camera sees only a short piece of it, for
+        up to line_memory_s, the piece is continued with the remembered line beyond it, if
+        the two agree (the piece ends within line_memory_tol of it). In a sharp corner the
+        line bends away ~35 cm ahead and then leaves the narrow view as the car gets close
+        (races 2026-12-23 19:48, 20:01): steering by the short piece alone went
+        straight on. Returns the line to aim along, or None to use pts as they are."""
+        if self.line_memory is None or pts is None or len(pts) < 2:
+            return None
+        dist = np.hypot(pts[:, 0], pts[:, 1])
+        if dist.max() >= self.lookahead + self.line_memory_reach:   # seen far: remember it
+            self._mem, self._mem_age = self._to_odo(pts), 0.0
+            return None
+        if self._mem is None or self._mem_age > self.line_memory or dist.max() >= self.lookahead + 3:
+            return None
+        mem = self._to_car(self._mem)
+        gap = np.hypot(*(mem - pts[-1]).T)
+        k = int(np.argmin(gap))
+        if gap[k] > self.line_memory_tol:
+            return None                                 # not the same line any more
+        beyond = mem[k + 1:]
+        beyond = beyond[np.hypot(beyond[:, 0], beyond[:, 1]) > dist[-1]]
+        if not len(beyond):
+            return None
+        return np.vstack([pts, beyond])
+
     def _extended(self, pts):
         """A line that ends before the look-ahead, continued straight along its last
         stretch (the last ~5 cm) until it reaches it. In a sharp corner only 2-3 dashes of
@@ -989,7 +1030,10 @@ class LaneFollower:
         self.lost_time = 0.0
         # Target: the point on the dash chain `lookahead` cm from the car.
         pts = self.path
-        fwd, right = self._lookahead_point(self._extended(pts) if self.extend_short_line else pts)
+        aim = self._remembered(pts) if state == "FOLLOW" else None
+        if aim is None:
+            aim = self._extended(pts) if self.extend_short_line else pts
+        fwd, right = self._lookahead_point(aim)
         self.target = (fwd, right)
         raw = math.degrees(math.atan2(right, max(fwd, 1e-6)))     # + = target to the right
         if self.kappa_tau is None:
