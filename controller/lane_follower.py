@@ -106,7 +106,7 @@ class LaneFollower:
                  # curvature-aware control (real car; see controller/tuning.py CONTROL)
                  kappa_tau_s=None, kappa_jump_per_cm=math.inf, limits_kappa_jump_per_cm=None,
                  delta_u_max=None, k_kappa=None, pursuit_min_l_cm=1.0,
-                 pursuit_max_l_cm=math.inf,
+                 pursuit_max_l_cm=math.inf, extend_short_line=False,
                  # covariance-gated hold when the line is lost (real car; tuning.py STATE)
                  p_max=None, p_max_frames=3, tau_track=None, track_near_cm=25.0, blend_s=0.0,
                  kf_q=(5.0, 100.0), kf_q_lost=(20.0, 150.0), kf_r=(2.0, 25.0), kf_gate=16.0,
@@ -161,6 +161,7 @@ class LaneFollower:
         self.limits_kappa_jump = kappa_jump_per_cm if limits_kappa_jump_per_cm is None else limits_kappa_jump_per_cm
         self.delta_u_max, self.k_kappa = delta_u_max, k_kappa
         self.pursuit_min_l, self.pursuit_max_l = pursuit_min_l_cm, pursuit_max_l_cm
+        self.extend_short_line = extend_short_line
         self.p_max, self.p_max_frames, self.tau_track = p_max, p_max_frames, tau_track
         self.track_near, self.blend_s = track_near_cm, blend_s
         self.kf_r_low_conf, self.kf_r_limits, self.log_events = kf_r_low_conf, kf_r_limits, log_events
@@ -921,6 +922,30 @@ class LaneFollower:
             fwd, right = pts[k]
         return float(fwd), float(right)
 
+    def _extended(self, pts):
+        """A line that ends before the look-ahead, continued straight along its last
+        stretch (the last ~5 cm) until it reaches it. In a sharp corner only 2-3 dashes of
+        the line are seen, ending ~18 cm ahead; their last dash is almost straight ahead
+        while the line runs off to the side, so aiming at it straightened the wheel in the
+        middle of the turn (race 2026-12-23 19:48: 77 -> 52 %, then lost and off the mat)."""
+        if len(pts) < 2:
+            return pts
+        dist = np.hypot(pts[:, 0], pts[:, 1])
+        if np.any(dist >= self.lookahead):
+            return pts
+        along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])
+        k = int(np.searchsorted(along, along[-1] - 5.0, side="right")) - 1
+        d = pts[-1] - pts[max(0, min(k, len(pts) - 2))]
+        n = math.hypot(*d)
+        if n < 1e-6 or d[0] < 0:                        # no direction, or it runs back
+            return pts
+        u = d / n
+        # |p + t u| = lookahead: t = -p.u + sqrt((p.u)^2 - |p|^2 + L^2)
+        p = pts[-1]
+        pu = float(p @ u)
+        t = -pu + math.sqrt(max(pu * pu - float(p @ p) + self.lookahead ** 2, 0.0))
+        return np.vstack([pts, p + t * u])
+
     def _peak_turn(self):
         """The most-turned wheel of the last `hold_peak` s of following: on the side the
         wheel is turned now, or on either side if it is nearly straight (None if off)."""
@@ -964,7 +989,7 @@ class LaneFollower:
         self.lost_time = 0.0
         # Target: the point on the dash chain `lookahead` cm from the car.
         pts = self.path
-        fwd, right = self._lookahead_point(pts)
+        fwd, right = self._lookahead_point(self._extended(pts) if self.extend_short_line else pts)
         self.target = (fwd, right)
         raw = math.degrees(math.atan2(right, max(fwd, 1e-6)))     # + = target to the right
         if self.kappa_tau is None:

@@ -64,6 +64,11 @@ CONTROL = dict(
     # little, and with 0.25 s latency the simulator left the mat.
     pursuit_min_l_cm=22.0,
     pursuit_max_l_cm=30.0,
+    # A line that ends before the look-ahead (2-3 dashes in a sharp corner) is continued
+    # straight along its last ~5 cm up to it. Aiming at its last dash, which is almost
+    # straight ahead while the line runs off to the side, straightened the wheel mid-turn
+    # (race 2026-12-23 19:48, a second track with sharper corners: 77 -> 52 %, off the mat).
+    extend_short_line=True,
     # One frame may change kappa at most this much (1/cm): only outliers are cut. A sharp
     # corner moves kappa ~0.02-0.03 per frame and must pass (the old 8 deg/frame clamp on
     # the angle cost 2-3 frames at the corner of race 2026-12-21 21:49).
