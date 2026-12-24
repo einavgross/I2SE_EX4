@@ -182,3 +182,52 @@ def test_lone_dark_blob_is_not_followed():
     ctl.path = None
     assert not ctl.detect(frame)
 
+
+
+
+
+
+def test_lap_timer_counts_laps_and_times():
+    from run_car import LapTimer, fmt_time
+    t = LapTimer()
+    assert t.elapsed(5.0) == 0 and t.lap(5.0) is None and t.running   # L before the start: starts it
+    t.reset()
+    t.go(10.0)
+    assert t.lap(40.5) == 30.5 and t.lap(65.0) == 24.5
+    assert len(t.laps) == 2 and t.best == 24.5 and t.last == 24.5
+    assert t.elapsed(70.0) == 60.0 and t.current(70.0) == 5.0
+    t.stop(70.0)
+    assert t.elapsed(99.0) == 60.0 and not t.running                  # frozen at the end
+    assert fmt_time(83.456) == "1:23.46" and fmt_time(None) == "-"
+    assert t.lines(70.0)[0] == "TIME 1:00.00"
+    import numpy as np
+    img = np.zeros((360, 640, 3), np.uint8)
+    t.draw(img, 70.0)
+    assert img[:, 320:].any() and not img[:, :200].any()             # top right
+
+
+def test_race_saves_laps_and_timer_runs_with_the_race(tmp_path):
+    import csv
+    import cv2
+    from run_car import Autopilot, demo_lane_follower
+    from sim import RCSim
+    sim = RCSim("default", fps=P.VIDEO_FPS)
+    pilot = Autopilot(demo_lane_follower, races_dir=tmp_path)
+    frame = sim.reset()
+    pilot.start()
+    assert pilot.timer.running and pilot.in_race
+    for number in range(30):
+        wheel, speed = pilot.update(cv2.resize(frame, (640, 480)), number, True, 20, (50, 0))
+        frame, _ = sim.step(wheel, speed)
+        if number in (10, 20):
+            pilot.timer.lap(time.monotonic())
+    pilot.update(None, 30, False, 20, (50, 0))          # TAB off: the race ends
+    assert not pilot.timer.running and len(pilot.timer.laps) == 2
+    race = next(tmp_path.iterdir())
+    rows = list(csv.reader(open(race / "laps.csv")))
+    assert rows[0] == ["lap", "lap_time", "total_time"] and len(rows) == 3
+    # Manual driving: the clock is not stopped by the manual frames.
+    pilot.timer.reset()
+    pilot.timer.go(time.monotonic())
+    pilot.update(None, 31, False, 20, (50, 30))
+    assert pilot.timer.running

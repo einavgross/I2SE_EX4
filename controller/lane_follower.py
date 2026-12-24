@@ -59,6 +59,9 @@ import numpy as np
 from sim.camera import CameraParams, FPVCamera
 from sim.car import CarParams
 
+from controller.lane_state import LaneKalman, measure_line
+from controller.turn_meter import TurnMeter
+
 YELLOW = (0, 255, 255)  # BGR
 LEFT_COLOR = (255, 120, 40)    # BGR (blue) - left limit
 RIGHT_COLOR = (60, 60, 255)    # BGR (red) - right limit
@@ -82,7 +85,42 @@ class LaneFollower:
                  edge_min_len_cm=8.0, scan_straight_s=1.5, search_timeout_s=30.0,
                  search=True,
                  # left / right limits (solid lines)
-                 lane_width_cm=22.0, limit_hold_s=1.5):
+                 lane_width_cm=22.0, limit_hold_s=1.5,
+                 # smoothing (real car; off by default): the target angle is low-passed
+                 # with time constant `target_tau_s`, and may move at most `target_jump_deg`
+                 # per frame (`limits_jump_deg` while following the limits). A limits target
+                 # more than `limits_max_dev_deg` from the current one is not trusted.
+                 target_tau_s=0.0, target_jump_deg=math.inf, limits_jump_deg=None,
+                 limits_max_dev_deg=math.inf, speed_rate=math.inf, d_tau_s=0.0,
+                 hold_peak_s=None, fan_back_cm=None,
+                 # where the dashed line may be (real car; off by default): the first dash
+                 # within `start_max_right_cm` of the car's axis, no dash further than
+                 # `dash_max_right_cm` to the side, only on the mat (`mat_hsv`), and a line
+                 # of just 2 dashes not more than `cross_max_deg` across the car's heading
+                 start_max_right_cm=None, dash_max_right_cm=None, mat_hsv=None, cross_max_deg=None,
+                 # lane topology and robust fitting (real car; see controller/tuning.py)
+                 topology_max_wrong=None, fold_max_deg_per_cm=None, fit_huber_cm=None,
+                 fit_for_control=False, kappa_max_per_cm=None, max_shift_cm=None, shift_max_age_s=0.3,
+                 local_dark_ratio=None, local_bg_cm=4.0,
+                 link_sharp_deg=None, link_sharp_cm=9.0, link_sharp_area_cm2=1.6,
+                 shift_near_cm=None,
+                 # curvature-aware control (real car; see controller/tuning.py CONTROL)
+                 kappa_tau_s=None, kappa_jump_per_cm=math.inf, limits_kappa_jump_per_cm=None,
+                 delta_u_max=None, k_kappa=None, pursuit_min_l_cm=1.0,
+                 pursuit_max_l_cm=math.inf, extend_short_line=False,
+                 line_memory_s=None, line_memory_reach_cm=8.0, line_memory_tol_cm=4.0,
+                 across_start_cm=None, across_deg=60.0,
+                 solid_piece_cm=None, solid_min_cm=12.0, follow_seen_s=None, follow_seen_cm=2.5,
+                 # covariance-gated hold when the line is lost (real car; tuning.py STATE)
+                 p_max=None, p_max_frames=3, tau_track=None, track_near_cm=25.0, blend_s=0.0,
+                 kf_q=(5.0, 100.0), kf_q_lost=(20.0, 150.0), kf_r=(2.0, 25.0), kf_gate=16.0,
+                 kf_r_low_conf=3.0, kf_r_limits=4.0, log_events=False,
+                 # safe recovery (real car; tuning.py RECOVERY)
+                 reacq_frames=None, hold_decay_s=None, hold_smooth_s=0.15,
+                 kf_max_heading_deg=None, flip_max_deg=None,
+                 hold_peak_turn=False, hold_keep_s=0.0,
+                 blind_turn_deg=None, blind_turn_max_s=4.0, blind_turn_min_rate=15.0,
+                 turn_wide_dash_cm=None, turn_wide_start_cm=None, turn_wide_min=20.0):
         cam = replace(camera or CameraParams(), noise_std=0, blur=0)
         self.car = car or CarParams()        # nominal car model, for dead reckoning only
         self.hold_s, self.search_speed, self.search_kp = hold_s, search_speed, search_kp
@@ -103,6 +141,49 @@ class LaneFollower:
         self.max_speed, self.min_speed = max_speed, min_speed
         self.slow_angle, self.slow_turn = slow_angle_deg, slow_turn_deg
         self.lane_width0, self.limit_hold = lane_width_cm, limit_hold_s
+        self.target_tau, self.target_jump = target_tau_s, target_jump_deg
+        self.limits_jump = target_jump_deg if limits_jump_deg is None else limits_jump_deg
+        self.limits_max_dev, self.speed_rate = limits_max_dev_deg, speed_rate
+        self.d_tau = d_tau_s                            # low-pass of the derivative term
+        # Lost hold: keep the hardest turn of the last `hold_peak_s` s, on the side the car
+        # is turning (None: the last wheel). A misread just before the line was lost (a
+        # damaged picture) cannot straighten the car in the middle of a turn.
+        self.hold_peak = hold_peak_s
+        # A chain whose dashes come back toward the car by more than this is not the lane
+        # line (block edges of a damaged picture, a line across the view): not followed.
+        self.fan_back = fan_back_cm
+        self.start_max_right, self.dash_max_right = start_max_right_cm, dash_max_right_cm
+        self.mat_hsv, self.cross_max = mat_hsv, cross_max_deg
+        self.mat_fill_cm = 2.0                          # lines on the mat are filled over this
+        self.cross_small = 1.6                          # cm^2: a dash this small may be a piece
+        self.topology_max_wrong, self.fold_max = topology_max_wrong, fold_max_deg_per_cm
+        self.fit_huber, self.fit_for_control = fit_huber_cm, fit_for_control
+        self.kappa_max, self.max_shift, self.shift_max_age = kappa_max_per_cm, max_shift_cm, shift_max_age_s
+        self.local_dark, self.local_bg = local_dark_ratio, local_bg_cm
+        self.link_sharp, self.link_sharp_cm, self.link_sharp_area = link_sharp_deg, link_sharp_cm, link_sharp_area_cm2
+        self.shift_near = shift_near_cm
+        self.kappa_tau, self.kappa_jump = kappa_tau_s, kappa_jump_per_cm
+        self.limits_kappa_jump = kappa_jump_per_cm if limits_kappa_jump_per_cm is None else limits_kappa_jump_per_cm
+        self.delta_u_max, self.k_kappa = delta_u_max, k_kappa
+        self.pursuit_min_l, self.pursuit_max_l = pursuit_min_l_cm, pursuit_max_l_cm
+        self.extend_short_line = extend_short_line
+        self.line_memory, self.line_memory_reach, self.line_memory_tol = \
+            line_memory_s, line_memory_reach_cm, line_memory_tol_cm
+        self.across_start, self.across_deg = across_start_cm, across_deg
+        self.solid_piece, self.solid_min = solid_piece_cm, solid_min_cm
+        self.follow_seen, self.follow_seen_tol = follow_seen_s, follow_seen_cm
+        self.p_max, self.p_max_frames, self.tau_track = p_max, p_max_frames, tau_track
+        self.track_near, self.blend_s = track_near_cm, blend_s
+        self.kf_r_low_conf, self.kf_r_limits, self.log_events = kf_r_low_conf, kf_r_limits, log_events
+        self.reacq_frames, self.hold_decay, self.hold_smooth = reacq_frames, hold_decay_s, hold_smooth_s
+        self.kf_max_heading, self.flip_max = kf_max_heading_deg, flip_max_deg
+        self.hold_peak_turn, self.hold_keep = hold_peak_turn, hold_keep_s
+        self.blind_turn, self.blind_turn_max_s = blind_turn_deg, blind_turn_max_s
+        self.blind_turn_min_rate = blind_turn_min_rate
+        self.turn_meter = TurnMeter(cam)
+        self.turn_wide_dash, self.turn_wide_start, self.turn_wide_min = \
+            turn_wide_dash_cm, turn_wide_start_cm, turn_wide_min
+        self.kf = LaneKalman(kf_q, kf_q_lost, kf_r, kf_gate)
 
         # Bird's-eye pixel (col, row) -> ground (fwd, right). Row 0 = far, col 0 = left.
         s = self.s
@@ -134,11 +215,40 @@ class LaneFollower:
         self.limits = {"left": None, "right": None}   # (fwd, right) cm, near -> far
         self.lane_width = self.lane_width0            # learned from the limits
         self.since_dashes = math.inf                  # s since the dashed line was seen
+        self.angle_f = None                           # filtered target angle (deg)
+        self.kappa = self.kappa_f = None              # pure-pursuit curvature, raw / filtered (1/cm)
+        self.path_dashes = None                       # the dash centers of the line (drawn)
+        self.fit = None                               # robust fit of the line, every 1 cm
+        self._prev_fit, self._fit_age = None, math.inf  # last accepted fit, odometry frame
+        self._mem, self._mem_age = None, math.inf     # last long line seen, odometry frame
+        self.rejected = None                          # why the last line was not followed
+        self._recent = deque()                        # (time, wheel) while following
+        self._clock = 0.0
+        self.kf.reset()                               # step 3: held estimate of the line
+        self.reason = None                            # why the line is not followed
+        self._p_over = 0                              # frames with trace(P) > p_max
+        self._blend = None                            # (wheel when re-found, time since)
+        self._frame = None
+        self.held = None                              # the held line while LOST (drawn)
+        self._valid_run = 0                           # line frames in a row since a loss
+        self._recovering = False                      # speed kept at v_min until reacq_frames
+        self._wheel_s = None                          # smoothed wheel while following
+        self._hold_wheel = None                       # ...as it was when the line was lost
+        self.turn_meter.reset()
+        self._new_blind_turn()
+        self._prev_raw, self._flips = None, 0         # last target angle; flips rejected
         self.resume()
+
+    def _new_blind_turn(self):
+        self.blind_deg = 0.0                          # turned since the line was lost (+ = right)
+        self._blind_s = 0.0                           # ...and for how long
+        self._blind_unseen = 0                        # frames in a row the turn was not measured
+        self._blind_over = False                      # stopped: not again until the line is back
 
     def resume(self):
         """Start (or restart) autonomous control, keeping the memory of the line."""
         self.prev_angle = None      # no derivative on the first frame after a (re)start
+        self.d_angle_f = 0.0
         self.lost_time = 0.0
         self.search_time = 0.0
         self.scan_turned, self.scan_straight = 0.0, 0.0
@@ -163,6 +273,14 @@ class LaneFollower:
         return g[:, :2] / g[:, 2:3]
 
     # ------------------------------------------------------------- perception
+    def _local_background(self, bev, white):
+        """The mat's brightness around each pixel, without the lines on it: a closing wider
+        than a line, then a blur. Outside the camera's view counts as mat, not as black."""
+        k = max(3, int(round(self.local_bg * self.s)) | 1)
+        img = np.where(self.visible, bev, white).astype(np.float32)
+        ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        return cv2.blur(cv2.morphologyEx(img, cv2.MORPH_CLOSE, ker), (k, k))
+
     def find_dashes(self, frame):
         """Centers (fwd, right) in cm of the dash-shaped dark blobs in the frame."""
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
@@ -170,11 +288,91 @@ class LaneFollower:
         seen = bev[self.visible]
         white = float(np.percentile(seen[::7], 90)) if seen.size else 255.0
         dark = ((bev < self.dark_ratio * white) & self.visible).astype(np.uint8)
+        found = self._dash_blobs(dark, limits=True)
+        if found is None:
+            return np.empty((0, 2))
+        c, areas, cut_ok = found
+        if self.local_dark is not None:
+            # Faint dashes (far, blurred, on a bright part of the mat): darker than the mat
+            # around them, though not darker than the global threshold. Found in their own
+            # mask and only added, so they never merge with the dashes and lines above.
+            faint = ((bev < self.local_dark * self._local_background(bev, white)) &
+                     self.visible).astype(np.uint8)
+            more = self._dash_blobs(faint, limits=False)
+            if more is not None and more[2].any():
+                mc, ma = more[0][more[2]], more[1][more[2]]
+                if len(c):
+                    gap = np.hypot(mc[:, None, 0] - c[None, :, 0], mc[:, None, 1] - c[None, :, 1]).min(1)
+                    new = gap > self.local_bg * self.s
+                    mc, ma = mc[new], ma[new]
+                c, areas = np.vstack([c, mc]), np.concatenate([areas, ma])
+                cut_ok = np.concatenate([cut_ok, np.ones(len(mc), bool)])
+        self.partial = not cut_ok.any()                 # only cut-off dashes in view
+        if not self.partial:
+            # Fallback (car far off the line): dash-sized blobs at the edge of the view.
+            # They might be cut-off pieces of a solid line, so they are used only when no
+            # complete dash is visible - enough to steer back until real dashes appear.
+            c, areas = c[cut_ok], areas[cut_ok]
+        dashes = self._bev_to_ground(c[:, 0], c[:, 1])
+        if self.solid_piece is not None and len(dashes):
+            keep = ~self._solid_pieces(dashes)
+            dashes, areas = dashes[keep], areas[keep]
+        self.dash_areas = areas                         # cm^2, same order as the dashes
+        return dashes
 
+    def _on_seen_line(self, dashes):
+        """Which dashes lie on the middle line seen up to follow_seen s ago (moved with the
+        car), and how far along it (index)."""
+        if self.follow_seen is None or self._mem is None or self._mem_age > self.follow_seen:
+            return np.zeros(len(dashes), bool), np.zeros(len(dashes), int)
+        mem = self._to_car(self._mem)
+        gap = np.hypot(dashes[:, None, 0] - mem[None, :, 0], dashes[:, None, 1] - mem[None, :, 1])
+        return gap.min(axis=1) <= self.follow_seen_tol, gap.argmin(axis=1)
+
+    def _solid_pieces(self, dashes):
+        """True for the blobs that go on where a solid line ends: pieces of that line, not
+        dashes. Ceiling lamps mirrored in the black line cut it into dash-size pieces, and the
+        car took them for the middle line (race 2026-12-24 00:32, off the mat twice)."""
+        piece = np.zeros(len(dashes), bool)
+        if self._edge_ids is None or not len(self._edge_ids):
+            return piece
+        rows, cols = np.nonzero(np.isin(self._labels, self._edge_ids))
+        pts, ids = self._bev_to_ground(cols, rows), self._labels[rows, cols]
+        for i in self._edge_ids:
+            p = pts[ids == i]
+            a = p[np.argmax(np.hypot(*(p - p.mean(axis=0)).T))]     # the line's two ends
+            b = p[np.argmax(np.hypot(*(p - a).T))]
+            if np.hypot(*(b - a)) < self.solid_min:     # may be two dashes run together
+                continue
+            for tip in (a, b):
+                d = np.hypot(*(p - tip).T)
+                back = p[(d > 3.0) & (d < 6.0)]
+                if not len(back):
+                    continue
+                u = tip - back.mean(axis=0)
+                u /= math.hypot(*u) + 1e-9
+                while True:                             # from piece to piece
+                    v = dashes - tip
+                    L = np.hypot(v[:, 0], v[:, 1])
+                    on = (~piece) & (L <= self.solid_piece) & (v @ u >= 0.85 * L) & (L > 0.3)
+                    if not on.any():
+                        break
+                    j = int(np.flatnonzero(on)[np.argmin(L[on])])
+                    piece[j] = True
+                    u = 0.5 * u + 0.5 * v[j] / L[j]
+                    u /= math.hypot(*u)
+                    tip = dashes[j]
+        return piece
+
+    def _dash_blobs(self, dark, limits):
+        """Dash-sized blobs of a dark mask: BEV centers, areas (cm^2) and whether each is
+        whole (does not touch the view edge). With limits, also keeps the long thin blobs
+        (the solid limit lines) for find_limits. None when the mask is empty."""
         n, labels, stats, cents = cv2.connectedComponentsWithStats(dark, connectivity=8)
         if n <= 1:
-            self._edge_ids = None
-            return np.empty((0, 2))
+            if limits:
+                self._edge_ids = None
+            return None
         cut = np.zeros(n, bool)
         cut[np.unique(labels[self.edge_zone & (dark > 0)])] = True   # touches view edge
         s, s2 = self.s, self.s ** 2
@@ -186,26 +384,22 @@ class LaneFollower:
                      (width <= self.dash_w) & (area >= self.dash_area[0]) &
                      (area <= self.dash_area[1]))
         dash_like[0] = False                            # label 0 = background
-        # Solid limit lines (only used to search for the lane): long, thin blobs.
-        line_like = (length >= self.edge_min_len) & (width <= self.dash_w)
-        line_like[0] = False
-        self._labels, self._edge_ids = labels, np.flatnonzero(line_like)
-        ok = dash_like & ~cut
-        self.partial = not ok.any()                     # only cut-off dashes in view
-        if self.partial:
-            # Fallback (car far off the line): dash-sized blobs at the edge of the view.
-            # They might be cut-off pieces of a solid line, so they are used only when no
-            # complete dash is visible - enough to steer back until real dashes appear.
-            ok = dash_like
-        c = cents[ok]
-        return self._bev_to_ground(c[:, 0], c[:, 1])
+        if limits:
+            # Solid limit lines (only used to search for the lane): long, thin blobs.
+            line_like = (length >= self.edge_min_len) & (width <= self.dash_w)
+            line_like[0] = False
+            self._labels, self._edge_ids = labels, np.flatnonzero(line_like)
+        return cents[dash_like], area[dash_like], ~cut[dash_like]
 
     def chain(self, dashes):
         """Link dashes into the middle line, starting next to the car."""
         if len(dashes) == 0:
             return None
         dist = np.hypot(dashes[:, 0], dashes[:, 1])
-        cand = np.flatnonzero(dist < self.start_max)
+        near = dist < self.start_max
+        if self.start_max_right is not None and self._tracking:   # the line starts ahead
+            near &= self._within_side(dashes[:, 1], self.start_max_right, self.turn_wide_start)
+        cand = np.flatnonzero(near)
         if cand.size == 0:
             return None
         if self.path is not None:                       # continuity with the last frame
@@ -216,7 +410,7 @@ class LaneFollower:
         else:
             i = int(cand[np.argmin(dist[cand])])
         path = [dashes[i]]
-        used = {i}
+        used, last = {i}, i
         if self.path is not None and len(self.path) > 1:  # first direction: as last frame
             d = self.path[1] - self.path[0]
             u = d / (math.hypot(*d) + 1e-9)
@@ -232,12 +426,33 @@ class LaneFollower:
             else:
                 u = dashes[i] / (dist[i] + 1e-9)        # lone dash: away from the car
         cos_max = math.cos(math.radians(self.link_turn))
+        # A sharp corner: when no dash continues a line of 2+ dashes, the next one may turn
+        # more, if it is close and a full-size dash (pieces of a solid line are smaller).
+        sharp = None
+        if self.link_sharp is not None:
+            areas = getattr(self, "dash_areas", None)
+            big = (np.asarray(areas) >= self.link_sharp_area if areas is not None and
+                   len(areas) == len(dashes) else np.zeros(len(dashes), bool))
+            sharp = (big, math.cos(math.radians(self.link_sharp)))
+        seen = None                                     # dashes on the line seen a moment ago
+        if self.follow_seen is not None:
+            seen, along = self._on_seen_line(dashes)
         while True:
             v = dashes - path[-1]
             L = np.hypot(v[:, 0], v[:, 1])
             cosang = (v @ u) / np.maximum(L, 1e-9)
             ok = (L >= self.link[0]) & (L <= self.link[1]) & (cosang >= cos_max)
             ok[list(used)] = False
+            if sharp is not None and not ok.any() and len(path) >= 2:   # only when the line
+                # would end here, and its direction is known (2+ dashes)
+                ok = (sharp[0] & (L >= self.link[0]) & (L <= self.link_sharp_cm) &
+                      (cosang >= sharp[1]))
+            ok[list(used)] = False
+            if seen is not None and seen[last]:
+                on = seen & (along > along[last]) & (L >= self.link[0]) & (L <= self.link[1])
+                on[list(used)] = False
+                if on.any():                            # it goes on there, not straight ahead
+                    ok = on
             if not ok.any():
                 break
             j = int(np.flatnonzero(ok)[np.argmin(L[ok])])
@@ -246,16 +461,189 @@ class LaneFollower:
             u /= math.hypot(*u)
             path.append(dashes[j])
             used.add(j)
+            last = j
         return np.array(path)
 
     def detect(self, frame):
         last = self.path
-        self.dashes = self.find_dashes(frame)
+        self.dashes = self._where_the_line_can_be(self.find_dashes(frame), frame)
         self.path = self.chain(self.dashes)
         if self.path is not None and len(self.path) < self.min_dashes:
             self.path = None                            # too short to be sure it is the line
+        if self.path is not None and len(self.path) == 2 and self.cross_max is not None:
+            d = self.path[1] - self.path[0]             # 2 small dashes side by side, across the
+            k = [int(np.argmin(np.hypot(*(self.dashes - q).T))) for q in self.path]   # car:
+            small = len(self.dash_areas) == len(self.dashes) and max(self.dash_areas[k]) < self.cross_small
+            if small and math.degrees(math.atan2(abs(d[1]), d[0])) > self.cross_max:
+                self.path = None                        # pieces of a solid line seen across
+        self.path_dashes = self.path
+        self._fit_age += self.dt
+        if self.path is not None:
+            self.path = self._sane_line(self.path)      # topology, fold, fit, curvature, jump
+        if self.path is not None and self.fan_back is not None:
+            d = np.hypot(self.path_dashes[:, 0], self.path_dashes[:, 1])
+            if np.any(d < np.maximum.accumulate(d) - self.fan_back):   # comes back to the car
+                self.path = None
+        if self.path is not None and self.across_start is not None and self._tracking:
+            pd = self.path_dashes                       # far off and across the car: another
+            d = pd[-1] - pd[0]                          # part of the track, not this line
+            if (math.hypot(*pd[0]) >= self.across_start and
+                    abs(math.degrees(math.atan2(d[1], d[0]))) >= self.across_deg):
+                self.rejected = "far_across"
+                self.path = None
+        if self.path is not None and self.flip_max is not None:
+            self.path = self._not_an_outlier(self.path)
         self.find_limits(self.path if self.path is not None else last)
+        self._check_topology()
         return self.path is not None
+
+    def _not_an_outlier(self, path):
+        """A line whose look-ahead point is outside the view (nearer than its near edge),
+        or whose target flips to the other side by more than flip_max deg in one frame,
+        is an artifact: rejected, but for at most 2 frames in a row (it may be real)."""
+        fwd, right = self._lookahead_point(path)
+        angle = math.degrees(math.atan2(right, max(fwd, 1e-6)))
+        bad = None
+        raw = self.path_dashes if self.path_dashes is not None else path
+        if np.max(raw[:, 0]) - raw[-1, 0] > 3.0:       # comes back toward the car: a line
+            self.rejected = "backward"                  # seen across it, not one to follow
+            return None
+        if fwd < self.near - 0.5:
+            bad = "out_of_view"
+        elif (self._prev_raw is not None and self.since_dashes <= 0.15 and
+              angle * self._prev_raw < 0 and abs(angle - self._prev_raw) > self.flip_max):
+            bad = "flipped"
+        if bad is not None and self._flips < 2:
+            self._flips += 1
+            self.rejected = bad
+            return None
+        self._flips = 0
+        self._prev_raw = angle
+        return path
+
+    # ------------------------------------------------ step 1: perception sanity
+    @staticmethod
+    def _turn_density(line):
+        """Total variation of the heading along a polyline: degrees turned per cm."""
+        seg = np.diff(line, axis=0)
+        L = np.hypot(seg[:, 0], seg[:, 1])
+        seg, L = seg[L > 1e-6], L[L > 1e-6]
+        if len(seg) < 2:
+            return 0.0
+        hd = np.unwrap(np.arctan2(seg[:, 1], seg[:, 0]))
+        return float(np.degrees(np.abs(np.diff(hd)).sum()) / max(L.sum(), 1e-6))
+
+    def _robust_fit(self, pts):
+        """Degree-2 curve x(s), y(s) in the distance s along the dashes, fitted with the
+        Huber loss (IRLS). Sampled every 1 cm over the dashes only: no extrapolation."""
+        s_ = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])
+        if s_[-1] < 1e-6:
+            return pts, 0.0
+        deg = 2 if len(pts) >= 4 else 1
+        w = np.ones(len(pts))
+        for _ in range(5):
+            coef = [np.polyfit(s_, pts[:, k], deg, w=np.sqrt(w)) for k in range(2)]
+            r = np.hypot(*(np.column_stack([np.polyval(c, s_) for c in coef]) - pts).T)
+            w = np.where(r <= self.fit_huber, 1.0, self.fit_huber / np.maximum(r, 1e-9))
+        u = np.linspace(0.0, s_[-1], max(int(s_[-1]) + 1, 2))
+        fit = np.column_stack([np.polyval(c, u) for c in coef])
+        kappa = 0.0
+        if deg == 2:                                    # |x'y'' - y'x''| / (x'^2 + y'^2)^1.5
+            d1 = [np.polyval(np.polyder(c), u) for c in coef]
+            d2 = [np.polyval(np.polyder(c, 2), u) for c in coef]
+            kappa = float(np.max(np.abs(d1[0] * d2[1] - d1[1] * d2[0]) /
+                                 np.maximum(d1[0] ** 2 + d1[1] ** 2, 1e-9) ** 1.5))
+        return fit, kappa
+
+    def _sane_line(self, path):
+        """The dashed line if it passes the perception checks (else None, and the reason
+        in self.rejected): not folded, a smooth curve no sharper than the car can drive,
+        and not jumped from the last frame's line. Returns the fitted curve when
+        fit_for_control, else the dashes."""
+        self.rejected = None
+        if self.fold_max is not None and len(path) >= 3 and self._turn_density(path) > self.fold_max:
+            self.rejected = "folded"
+            return None
+        if self.fit_huber is None:
+            return path
+        fit, kappa = self._robust_fit(path)
+        if self.kappa_max is not None and kappa > self.kappa_max:
+            self.rejected = "too_curved"
+            return None
+        if (self.max_shift is not None and self._prev_fit is not None
+                and self._fit_age <= self.shift_max_age):
+            prev = self._to_car(self._prev_fit)         # moved with the car since then
+            # Only the part near the car: a jump to another line moves all of it, while a
+            # corner that has just come into view only bends away further on.
+            near = fit if self.shift_near is None else fit[:max(2, int(self.shift_near) + 1)]
+            off, alongside = self._side_distance(near, prev)
+            if alongside.any() and np.percentile(np.abs(off[alongside]), 90) > self.max_shift:
+                self.rejected = "jumped"
+                return None
+        self.fit, self._prev_fit, self._fit_age = fit, self._to_odo(fit), 0.0   # ground-fixed
+        return fit if self.fit_for_control else path
+
+    def _check_topology(self):
+        """left limit < dashed line < right limit on every scanline across the lane: a limit
+        with too many points on the wrong side of the line (or folded) is dropped."""
+        if self.topology_max_wrong is None or self.path is None or len(self.path) < 2:
+            return
+        for side, sign in (("left", -1.0), ("right", 1.0)):
+            line = self.limits[side]
+            if line is None or len(line) < 2:
+                continue
+            off, alongside = self._side_distance(line, self.path)
+            wrong = (off * sign <= 0) & alongside
+            folded = self.fold_max is not None and len(line) >= 3 and self._turn_density(line) > self.fold_max
+            if folded or (alongside.any() and wrong.sum() > self.topology_max_wrong * alongside.sum()):
+                self.limits[side] = None
+
+    @property
+    def _tracking(self):
+        """The line was seen within the last second: look for it only near the car's axis.
+        At the start, or lost longer, the whole view (a car put down at an angle)."""
+        return self.since_dashes <= 1.0
+
+    def _within_side(self, right, limit, wide):
+        """|right| <= limit, but up to `wide` cm on the side the car is turning to hard (the
+        smoothed wheel more than turn_wide_min from straight): in a sharp corner the line
+        goes far to that side. The other side stays narrow (floor, other loops)."""
+        ok = np.abs(right) <= limit
+        if wide is not None and self._wheel_s is not None and abs(self._wheel_s - 50) > self.turn_wide_min:
+            side = 1.0 if self._wheel_s > 50 else -1.0
+            ok |= (right * side > 0) & (np.abs(right) <= wide)
+        return ok
+
+    def _where_the_line_can_be(self, dashes, frame):
+        """Only the dashes that can be the middle line: not far to the side (other loops of
+        the track, the floor beyond it), and on the pink mat (not marks on the floor)."""
+        areas = getattr(self, "dash_areas", None)
+        if areas is None or len(areas) != len(dashes):
+            areas = np.full(len(dashes), np.inf)
+        keep = np.ones(len(dashes), bool)
+        if len(dashes) and self.dash_max_right is not None and self._tracking:
+            keep &= self._within_side(dashes[:, 1], self.dash_max_right, self.turn_wide_dash)
+        if len(dashes) and self.mat_hsv is not None and frame is not None and frame.ndim == 3:
+            on = self._mat_mask(frame)
+            rows = np.clip(((self.far - dashes[:, 0]) * self.s).astype(int), 0, on.shape[0] - 1)
+            cols = np.clip(((dashes[:, 1] + self.span) * self.s).astype(int), 0, on.shape[1] - 1)
+            keep &= on[rows, cols]
+        self.dash_areas = areas[keep]
+        return dashes[keep]
+
+    def _mat_mask(self, frame):
+        """Bird's-eye mask of the mat, with the lines on it filled in."""
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        hues, s_min, v_min = self.mat_hsv
+        hue = np.zeros(hsv.shape[:2], bool)
+        for lo, hi in hues:
+            hue |= (hsv[..., 0] >= lo) & (hsv[..., 0] <= hi)
+        pink = (hue & (hsv[..., 1] >= s_min) & (hsv[..., 2] >= v_min)).astype(np.uint8) * 255
+        bev = cv2.warpPerspective(pink, self.M, self.bev_size, flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
+                                  borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        r = int(round(self.mat_fill_cm * self.s))       # a dash is ~1 cm wide: close over it
+        disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        return cv2.morphologyEx(bev, cv2.MORPH_CLOSE, disk) > 0
 
     @staticmethod
     def _resample(line, step_cm=1.0):
@@ -397,21 +785,150 @@ class LaneFollower:
 
     # ---------------------------------------------------------------- control
     def __call__(self, frame):
+        self._frame = frame
+        self.held = None
+        self._mem_age += self.dt
+        if self.blind_turn is not None:
+            self.turn_meter.push(frame)
         found, wrong_way, turned = self._observe(frame)
+        kf = self.p_max is not None
+        if kf:                                          # the line moves as the car drives
+            v, yaw = self._car_motion()
+            self.kf.predict(v, yaw, self.dt, lost=not found)
         if self.uturn is not None or (found and wrong_way):
             wheel, speed = self._turn_around(found, wrong_way)
         elif found:
             if not self.state.startswith("FOLLOW"):     # just re-found the line
+                if self.lost_time > self.hold_s:        # lost for long: start the filter afresh
+                    self.angle_f = self.kappa_f = None
+                if kf and self.blend_s > 0 and self.state != "TURNING AROUND":
+                    self._blend = [self.wheel, 0.0]     # from the held wheel, smoothly
                 self.resume()
+            self._set_reason(None)
+            self._valid_run += 1
+            if kf and (z := measure_line(self.path)) is not None and self._kf_usable(z):
+                low = self.path_dashes is not None and len(self.path_dashes) <= 2
+                self.kf.update(z, self.kf_r_low_conf if low else 1.0)
+            elif kf:                                    # seen, but too steep to measure: the
+                self.kf.seen()                          # car is not lost, so not less sure
             wheel, speed = self._follow()
-        elif (center := self.center_from_limits()) is not None:   # dashes missing for a moment
+        elif (center := self._trusted_limits()) is not None:   # dashes missing for a moment
             self.path = center
+            if kf and (z := measure_line(center)) is not None and self._kf_usable(z):
+                self.kf.update(z, self.kf_r_limits)
             wheel, speed = self._follow("FOLLOW LIMITS")
+        elif kf and not self.search_enabled:
+            wheel, speed = self._hold_state()
         else:
             wheel, speed = self._search(turned)
         self.wheel, self.speed = wheel, speed
         self.last_cmd = (wheel, speed)
         return wheel, speed
+
+    def _car_motion(self):
+        """Speed (cm/s) and yaw rate (deg/s, + = right) of the command sent last frame."""
+        p, (wheel, speed) = self.car, self.last_cmd
+        steer = math.radians((wheel - 50) / 50 * p.max_steer_deg)
+        v = 0.0 if speed < p.speed_deadband else \
+            (speed - p.speed_deadband) / (100 - p.speed_deadband) * p.max_speed_cms
+        return v, math.degrees(v / p.wheelbase_cm * math.tan(steer))
+
+    def _track_cover(self):
+        """Share of the view near the car (track_near cm) that is the pink mat."""
+        if self._frame is None or self.mat_hsv is None or self._frame.ndim != 3:
+            return 1.0
+        if not hasattr(self, "_near_view"):
+            fwd = self.far - (np.arange(self.bev_size[1]) + 0.5) / self.s
+            self._near_view = (fwd < self.track_near)[:, None] & self.visible
+        return float(self._mat_mask(self._frame)[self._near_view].mean())
+
+    def _set_reason(self, reason):
+        if reason != self.reason and self.log_events:
+            print(f"[lane] {self.state if reason else 'FOLLOW'}: {reason or 'line found'}"
+                  + (f" (trace P {self.kf.trace:.0f})" if reason else ""))
+        self.reason = reason
+
+    def _hold_state(self):
+        """The line is not seen: keep driving along the Kalman filter's held line, and stop
+        only when it has become too unsure (trace(P) > p_max for p_max_frames frames) or the
+        car is off the mat (less than tau_track of the view near the car is pink)."""
+        if self.state != "LOST":                        # just lost: the turn it was making
+            self._hold_wheel = self.wheel if self._wheel_s is None else self._wheel_s
+            peak = self._peak_turn() if self.hold_peak_turn else None
+            if (peak is not None and (peak - 50) * (self._hold_wheel - 50) > 0 and
+                    abs(peak - 50) > abs(self._hold_wheel - 50)):
+                self._hold_wheel = peak                 # the hardest turn of the last 0.3 s:
+                # in a sharp corner the line leaves the view while the turn still tightens
+            if self._valid_run >= (self.reacq_frames or 1):   # it was really found before
+                self._new_blind_turn()
+        self.lost_time += self.dt
+        self._blend = None
+        self._valid_run = 0
+        self._recovering = self.reacq_frames is not None
+        self._p_over = self._p_over + 1 if self.kf.trace > self.p_max else 0
+        off = self.tau_track is not None and self._track_cover() < self.tau_track
+        unsure = self._p_over >= self.p_max_frames
+        blind = self._blind_turn_on() and unsure and not off and self.kf.x is not None
+        if off or (unsure and not blind) or self.kf.x is None:
+            self._blind_over = True
+            self.state = "LOST - STOPPED"
+            self.target = None
+            self._set_reason("off_track" if off else "high_uncertainty")
+            return self.wheel, 0.0
+        # Not stopped: no dashed line in view at all, or a line that failed the checks.
+        lost = self.lost_time
+        self.state = "LOST"
+        self._set_reason("low_conf" if self.path_dashes is not None else "no_center")
+        line = self.kf.line(self.lookahead)
+        self.held = line if self._held_line_sane(line) else None
+        if self.hold_decay is not None:
+            # Keep the turn it was making (smoothed), slowly back toward straight: the car
+            # is usually lost in the middle of a curve, and a guess of where the line is
+            # can be far off (a line seen almost across the car).
+            fade = max(0.0, lost - self.hold_keep)      # kept as it is for hold_keep s
+            goal = 50.0 + (self._hold_wheel - 50.0) * math.exp(-fade / self.hold_decay)
+            if blind:                                   # finish the turn, not straighten
+                goal = self._hold_wheel
+            step = self.wheel_rate * self.dt
+            if self.delta_u_max is not None:
+                step = min(step, self.delta_u_max)
+            self.wheel = float(np.clip(goal, self.wheel - step, self.wheel + step))
+            self.target = None
+            return self.wheel, self.min_speed               # v_min while lost
+        self.path = line
+        wheel, speed = self._follow("LOST")
+        self.path = None        # a guess: not a reference for finding the line next frame
+        self.lost_time = lost
+        return wheel, min(speed, self.search_speed)
+
+    def _blind_turn_on(self):
+        """Lost in a real turn: may the car finish it blind? Limited by how far it has
+        really turned (seen in the room, TurnMeter), not by time: with a weak battery the car
+        turned at half the speed, and the time limit stopped it in the middle of the U-turn
+        (races 2026-12-23 22:29, 23:13, 23:14). Call once per lost frame."""
+        if self.blind_turn is None:
+            return False
+        turned = self.turn_meter.turned()
+        self._blind_unseen = self._blind_unseen + 1 if turned is None else 0
+        self.blind_deg += turned or 0.0
+        self._blind_s += self.dt
+        turn = self._hold_wheel - 50.0
+        return (not self._blind_over and abs(turn) > self.turn_wide_min and self._blind_unseen <= 5
+                and self.blind_turn_min_rate * self._blind_s
+                <= math.copysign(1.0, turn) * self.blind_deg < self.blind_turn
+                and self._blind_s < self.blind_turn_max_s)
+
+    def _kf_usable(self, z):
+        """A line seen almost across the car: where it crosses the station is a long
+        extension of it, not a measurement (it put the line 24 cm off, race 2026-12-22)."""
+        return self.kf_max_heading is None or abs(z[1]) <= self.kf_max_heading
+
+    def _held_line_sane(self, line):
+        """The held line is drawn only while it stays in the camera's view."""
+        if self.kf_max_heading is not None and abs(self.kf.x[1]) > self.kf_max_heading:
+            return False
+        return bool(np.all((line[:, 0] >= self.near - 1) & (line[:, 0] <= self.far + 1) &
+                           (np.abs(line[:, 1]) <= self.span)))
 
     def _steer_to(self, target, speed):
         """Drive toward a point (fwd, right). Behind the car -> full lock (no reverse)."""
@@ -444,6 +961,10 @@ class LaneFollower:
         if self.lost_time <= self.hold_s:               # hold, slower
             self.state = "LOST"
             self.target = None
+            peak = self._peak_turn() if self.lost_time > 0.1 else None   # not for one missed frame
+            if peak is not None:                        # to the hardest recent turn, smoothly
+                step = self.wheel_rate * self.dt
+                self.wheel = float(np.clip(peak, self.wheel - step, self.wheel + step))
             return self.wheel, min(self.speed, self.search_speed)
         if not self.search_enabled:                     # no search: stop (SRS FR-11)
             self.state = "LOST - STOPPED"
@@ -491,11 +1012,18 @@ class LaneFollower:
             self.scan_turned, self.scan_straight = 0.0, 0.0
         return 50.0, self.search_speed
 
-    def _follow(self, state="FOLLOW"):
-        self.state = state
-        self.lost_time = 0.0
-        # Target: the point on the dash chain `lookahead` cm from the car.
-        pts = self.path
+    def _trusted_limits(self):
+        """Lane center from the limits, unless it points far from where the car is steering
+        (one limit taken for the other, or a line beyond the mat)."""
+        center = self.center_from_limits()
+        if center is None or self.angle_f is None or not math.isfinite(self.limits_max_dev):
+            return center
+        fwd, right = self._lookahead_point(center)
+        if abs(math.degrees(math.atan2(right, max(fwd, 1e-6))) - self.angle_f) > self.limits_max_dev:
+            return None
+        return center
+
+    def _lookahead_point(self, pts):
         dist = np.hypot(pts[:, 0], pts[:, 1])
         k = int(np.argmax(dist >= self.lookahead)) if np.any(dist >= self.lookahead) else -1
         if k > 0:                                       # interpolate between two dashes
@@ -505,13 +1033,133 @@ class LaneFollower:
             fwd, right = a + np.clip(t, 0, 1) * (b - a)
         else:
             fwd, right = pts[k]
-        self.target = (float(fwd), float(right))
-        angle = math.degrees(math.atan2(right, max(fwd, 1e-6)))   # + = target to the right
+        return float(fwd), float(right)
+
+    def _remembered(self, pts):
+        """Line memory for sharp corners: the line seen reaching well past the look-ahead
+        is remembered (odometry frame). While the camera sees only a short piece of it, for
+        up to line_memory_s, the piece is continued with the remembered line beyond it, if
+        the two agree (the piece ends within line_memory_tol of it). In a sharp corner the
+        line bends away ~35 cm ahead and then leaves the narrow view as the car gets close
+        (races 2026-12-23 19:48, 20:01): steering by the short piece alone went
+        straight on. Returns the line to aim along, or None to use pts as they are."""
+        if self.line_memory is None or pts is None or len(pts) < 2:
+            return None
+        dist = np.hypot(pts[:, 0], pts[:, 1])
+        if dist.max() >= self.lookahead + self.line_memory_reach:   # seen far: remember it
+            self._mem, self._mem_age = self._to_odo(pts), 0.0
+            return None
+        if self._mem is None or self._mem_age > self.line_memory or dist.max() >= self.lookahead + 3:
+            return None
+        mem = self._to_car(self._mem)
+        gap = np.hypot(*(mem - pts[-1]).T)
+        k = int(np.argmin(gap))
+        if gap[k] > self.line_memory_tol:
+            return None                                 # not the same line any more
+        beyond = mem[k + 1:]
+        beyond = beyond[np.hypot(beyond[:, 0], beyond[:, 1]) > dist[-1]]
+        if not len(beyond):
+            return None
+        return np.vstack([pts, beyond])
+
+    def _extended(self, pts):
+        """A line that ends before the look-ahead, continued straight along its last
+        stretch (the last ~5 cm) until it reaches it. In a sharp corner only 2-3 dashes of
+        the line are seen, ending ~18 cm ahead; their last dash is almost straight ahead
+        while the line runs off to the side, so aiming at it straightened the wheel in the
+        middle of the turn (race 2026-12-23 19:48: 77 -> 52 %, then lost and off the mat)."""
+        if len(pts) < 2:
+            return pts
+        dist = np.hypot(pts[:, 0], pts[:, 1])
+        if np.any(dist >= self.lookahead):
+            return pts
+        along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])
+        k = int(np.searchsorted(along, along[-1] - 5.0, side="right")) - 1
+        d = pts[-1] - pts[max(0, min(k, len(pts) - 2))]
+        n = math.hypot(*d)
+        if n < 1e-6 or d[0] < 0:                        # no direction, or it runs back
+            return pts
+        u = d / n
+        # |p + t u| = lookahead: t = -p.u + sqrt((p.u)^2 - |p|^2 + L^2)
+        p = pts[-1]
+        pu = float(p @ u)
+        t = -pu + math.sqrt(max(pu * pu - float(p @ p) + self.lookahead ** 2, 0.0))
+        return np.vstack([pts, p + t * u])
+
+    def _peak_turn(self):
+        """The most-turned wheel of the last `hold_peak` s of following: on the side the
+        wheel is turned now, or on either side if it is nearly straight (None if off)."""
+        if self.hold_peak is None or not self._recent:
+            return None
+        wheels = [w for _, w in self._recent]
+        if abs(self.wheel - 50) >= 5:                   # turning: only that side counts
+            wheels = [w for w in wheels if (w - 50) * (self.wheel - 50) > 0]
+        peak = max(wheels, key=lambda w: abs(w - 50)) if wheels else None
+        return peak if peak is not None and abs(peak - 50) >= 5 else None
+
+    def _pursuit_angle(self, fwd, right, state):
+        """Pure pursuit: the curvature of the arc from the car through the look-ahead point,
+        kappa = 2 sin(alpha) / L (1/cm, + = right). Low-passed (EMA, kappa_tau_s); one frame
+        may change it at most kappa_jump (an outlier, not a corner). Returned as the target
+        angle that arc has at the nominal look-ahead, so the steering gain kp is unchanged."""
+        # A near point must not over-steer; a far one (the chain starts beyond the
+        # look-ahead) must not under-steer.
+        L = float(np.clip(math.hypot(fwd, right), self.pursuit_min_l, self.pursuit_max_l))
+        self.kappa = 2.0 * math.sin(math.atan2(right, max(fwd, 1e-6))) / L
+        jump = self.limits_kappa_jump if state == "FOLLOW LIMITS" else self.kappa_jump
+        if self.kappa_f is None:
+            self.kappa_f = self.kappa
+        else:
+            a = 1.0 - math.exp(-self.dt / self.kappa_tau) if self.kappa_tau > 0 else 1.0
+            self.kappa_f += a * float(np.clip(self.kappa - self.kappa_f, -jump, jump))
+        self.angle_f = math.degrees(math.asin(float(np.clip(self.kappa_f * self.lookahead / 2, -1, 1))))
+        return self.angle_f
+
+    def _filter_angle(self, angle, jump):
+        """Low-pass the target angle; one frame may move it at most `jump` deg."""
+        if self.angle_f is None:
+            self.angle_f = angle
+        else:
+            a = 1.0 - math.exp(-self.dt / self.target_tau) if self.target_tau > 0 else 1.0
+            self.angle_f += a * float(np.clip(angle - self.angle_f, -jump, jump))
+        return self.angle_f
+
+    def _follow(self, state="FOLLOW"):
+        self.state = state
+        self.lost_time = 0.0
+        # Target: the point on the dash chain `lookahead` cm from the car.
+        pts = self.path
+        aim = self._remembered(pts) if state == "FOLLOW" else None
+        if aim is None:
+            aim = self._extended(pts) if self.extend_short_line else pts
+        fwd, right = self._lookahead_point(aim)
+        self.target = (fwd, right)
+        raw = math.degrees(math.atan2(right, max(fwd, 1e-6)))     # + = target to the right
+        if self.kappa_tau is None:
+            angle = self._filter_angle(raw, self.limits_jump if state == "FOLLOW LIMITS" else self.target_jump)
+        else:
+            angle = self._pursuit_angle(fwd, right, state)
         d_angle = 0.0 if self.prev_angle is None else (angle - self.prev_angle) / self.dt
+        if self.d_tau > 0:                              # a noisy target must not kick the wheel
+            self.d_angle_f += (1.0 - math.exp(-self.dt / self.d_tau)) * (d_angle - self.d_angle_f)
+            d_angle = self.d_angle_f
         self.prev_angle = angle
         wheel = float(np.clip(50 + self.kp * angle + self.kd * d_angle, 0, 100))
         step = self.wheel_rate * self.dt                # the wheel may move this much per frame
+        if self.delta_u_max is not None:                # slew-rate clamp: |u_t - u_t-1| <= max
+            step = min(step, self.delta_u_max)
         self.wheel = float(np.clip(wheel, self.wheel - step, self.wheel + step))
+        if self._blend is not None:                     # re-found: blend from the held wheel
+            self._blend[1] += self.dt
+            b = min(1.0, self._blend[1] / self.blend_s)
+            self.wheel = self._blend[0] + b * (self.wheel - self._blend[0])
+            if b >= 1.0:
+                self._blend = None
+        if self.hold_peak is not None:
+            self._clock += self.dt
+            self._recent.append((self._clock, self.wheel))
+            while self._recent and self._clock - self._recent[0][0] > self.hold_peak:
+                self._recent.popleft()
 
         # Slow down for a large target angle or a sharp turn along the dash chain.
         turn = 0.0
@@ -519,8 +1167,23 @@ class LaneFollower:
             seg = np.diff(pts, axis=0)
             hd = np.degrees(np.arctan2(seg[:, 1], seg[:, 0]))
             turn = abs(hd[-1] - hd[0])
-        slow = min(1.0, max(abs(angle) / self.slow_angle, turn / self.slow_turn))
-        self.speed = float(self.max_speed - (self.max_speed - self.min_speed) * slow)
+        if self.k_kappa is not None and self.kappa_f is not None:   # v = v_max / (1 + k |kappa|)
+            speed = self.max_speed / (1.0 + self.k_kappa * abs(self.kappa_f))
+        else:
+            slow = min(1.0, max(abs(angle) / self.slow_angle, turn / self.slow_turn))
+            speed = float(self.max_speed - (self.max_speed - self.min_speed) * slow)
+        if self.speed > 0 and math.isfinite(self.speed_rate):   # no speed jumps while driving
+            step = self.speed_rate * self.dt
+            speed = float(np.clip(speed, self.speed - step, self.speed + step))
+        self.speed = float(np.clip(speed, self.min_speed, self.max_speed))
+        if self._recovering:                            # just re-found: v_min until it has
+            if state == "FOLLOW" and self._valid_run >= self.reacq_frames:   # been seen on
+                self._recovering = False                # reacq_frames frames in a row
+            else:
+                self.speed = min(self.speed, self.min_speed)
+        if state in ("FOLLOW", "FOLLOW LIMITS"):
+            a = 1.0 - math.exp(-self.dt / self.hold_smooth) if self.hold_smooth > 0 else 1.0
+            self._wheel_s = self.wheel if self._wheel_s is None else self._wheel_s + a * (self.wheel - self._wheel_s)
         return self.wheel, self.speed
 
     # ---------------------------------------------------------------- overlay
@@ -538,15 +1201,21 @@ class LaneFollower:
             if len(pts) > 1:
                 cv2.polylines(img, [np.round(pts * 16).astype(np.int32)], False, YELLOW,
                               max(2, int(3 * scale)), cv2.LINE_AA, 4)
-            for p in pts:
+            dots = self.path_dashes if self.path_dashes is not None and self.state == "FOLLOW" else self.path
+            for p in self._ground_to_image(dots) * scale:
                 cv2.circle(img, (int(p[0]), int(p[1])), max(2, int(2 * scale)), YELLOW, -1)
+        if self.held is not None:                       # the Kalman filter's held line
+            pts = self._ground_to_image(self.held) * scale
+            cv2.polylines(img, [np.round(pts * 16).astype(np.int32)], False, ORANGE,
+                          max(2, int(3 * scale)), cv2.LINE_AA, 4)
         if self.target is not None and self.target[0] > self.near:   # in view only
             tx, ty = self._ground_to_image([self.target])[0] * scale
             color = YELLOW if self.state.startswith("FOLLOW") else ORANGE
             if -1000 < tx < 10000 and -1000 < ty < 10000:
                 cv2.circle(img, (int(tx), int(ty)), max(3, int(5 * scale)), color, 2, cv2.LINE_AA)
         if self.state != "FOLLOW":
-            cv2.putText(img, self.state, (int(8 * scale), int(20 * scale)),
+            label = self.state if self.reason is None else f"{self.state}: {self.reason}"
+            cv2.putText(img, label, (int(8 * scale), int(20 * scale)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45 * scale, ORANGE, max(1, int(scale)), cv2.LINE_AA)
         if draw_text:
             draw_controls(img, self.wheel, self.speed)

@@ -11,6 +11,9 @@ Every race (autonomous mode on, until it ends) is saved to races/<date_time>/:
     original.mp4   the camera video
     overlay.mp4    the same with the lane lines and the Wheel % / Speed % sent
     commands.csv   time, frame, wheel, speed - one row per camera frame
+    laps.csv       lap, lap_time, total_time - if laps were counted (L)
+The race time runs from TAB (or, driving by hand, from the first move) until the race
+ends; it is shown top right with the laps, also in overlay.mp4.
 (not in --demo, which is not the real car)
 
 Controls (the car keeps its speed when the keys are released):
@@ -20,6 +23,8 @@ Controls (the car keeps its speed when the keys are released):
   LEFT / RIGHT   steer (springs back to center)
   1 .. 9, 0      speed limit 10 % .. 90 %, 100 % (starts at 20 %), also the autonomous speed
   , / .          steering trim left / right, if the car does not drive straight
+  L              lap: press as the car crosses the start line (counts laps, lap times)
+  BACKSPACE      race time and laps back to 0
   SPACE          emergency stop on/off (the speed goes back to 0)
   ESC            quit (stops the car)
 """
@@ -37,6 +42,7 @@ import cv2
 from car import CarLink, protocol
 from car.link import COMMAND_TIMEOUT
 from controller import LaneFollower, draw_controls
+from controller.tuning import CONTROL, PERCEPTION, RECOVERY, STATE
 from run_sim import ManualDriver, draw_bar, open_video_writer, to_surface
 from run_video import CAMERA, CONTROLLER
 from sim.camera import CameraParams
@@ -55,12 +61,117 @@ BAR_H = 84              # height of the panel below the video
 #  - no memory / searching: it relies on dead reckoning from the commands, which is wrong
 #    for the real car (it caused phantom U-turns at full lock). Line lost -> stop.
 #  - the wheel turns at most 300 %/s, so one bad frame cannot swing it lock to lock.
+# Smoother steering (races of 2026-12-16 20:44 and 2026-12-20; no extra lag in turns):
+#  - the target angle may move at most 8 deg per frame (4 while following the limits): a
+#    misread dash or limit is absorbed, a real curve passes through;
+#  - a limits target more than 15 deg from where the car steers is not trusted (it was
+#    often the other limit, swinging the wheel lock to lock);
+#  - the derivative term is low-passed (0.1 s): it amplified dash noise;
+#  - speed changes at most 20 %/s; the line lost in a tight turn: keep turning for 0.8 s,
+#    with the hardest turn of the last 0.3 s on that side (race 2026-12-21 14:46: damaged
+#    video swung the wheel from 12 to 33 just before the line was lost: it went straight on);
+#  - a dash chain that comes back toward the car (> 1 cm) is not the lane line: in that
+#    race the damaged picture's block edges made such chains;
+# Where the dashed line can be (race 2026-12-21 20:36: in a turn it followed two pieces of
+# the outer limit seen across the car, and drove off the mat; then lines on the floor):
+#  - the first dash within 18 cm of the car's axis, none further than 25 cm to the side;
+#  - dashes only on the pink mat;
+#  - a line of only 2 small dashes (< 1.6 cm^2: the pieces of the limit were ~1) may not
+#    run more than 60 deg across the car's heading (they ran at 76-90 deg).
+MAT_HSV = (((140, 179), (0, 8)), 50, 60)   # pink/red hue ranges (OpenCV 0..179), min S, min V
 LIVE_CAMERA = dict(CAMERA, pitch_deg=-1.5)
 LIVE_CONTROLLER = dict(CONTROLLER, far_cm=50.0, start_max_cm=35.0, link_cm=(1.5, 12.0), min_dashes=2,
-                       lane_width_cm=18.0, wheel_rate=300.0, search=False)
+                       lane_width_cm=18.0, wheel_rate=300.0, search=False,
+                       target_jump_deg=8.0, limits_jump_deg=4.0, limits_max_dev_deg=15.0,
+                       d_tau_s=0.1, speed_rate=20.0, hold_s=0.8, hold_peak_s=0.3,
+                       fan_back_cm=1.0, start_max_right_cm=18.0, dash_max_right_cm=25.0,
+                       mat_hsv=MAT_HSV, cross_max_deg=60.0,
+                       **PERCEPTION, **CONTROL, **STATE, **RECOVERY)   # controller/tuning.py
 CURVE_SPEED = 0.8       # autonomous: speed in sharp curves, as a part of the speed limit
 # ---------------------------------------------------------------------------------------
 RACES_DIR = Path(__file__).resolve().parent / "races"
+
+
+def fmt_time(t):
+    """83.456 -> '1:23.45'."""
+    if t is None:
+        return "-"
+    m, sec = divmod(max(t, 0.0), 60)
+    return f"{int(m)}:{sec:05.2f}"
+
+
+class LapTimer:
+    """Race time and laps. The clock starts with the race (TAB) or when the car first
+    moves; a lap is counted with L as the car crosses the start line (the real car has no
+    map, so nothing else can tell where a lap ends)."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.start, self.end, self.mark = None, None, None
+        self.laps = []                  # lap times, s
+
+    def go(self, now):
+        """Start the clock (if not running yet)."""
+        if self.start is None:
+            self.start = self.mark = now
+            self.end = None
+
+    def stop(self, now):
+        if self.start is not None and self.end is None:
+            self.end = now
+
+    def lap(self, now):
+        """The car crossed the start line: one more lap. Before the clock runs: starts it."""
+        if self.start is None or self.end is not None:
+            self.reset()
+            self.go(now)
+            return None
+        t = now - self.mark
+        self.laps.append(t)
+        self.mark = now
+        return t
+
+    @property
+    def running(self):
+        return self.start is not None and self.end is None
+
+    def elapsed(self, now):
+        if self.start is None:
+            return 0.0
+        return (self.end if self.end is not None else now) - self.start
+
+    def current(self, now):
+        """Time of the lap being driven."""
+        if self.mark is None:
+            return 0.0
+        return (self.end if self.end is not None else now) - self.mark
+
+    @property
+    def best(self):
+        return min(self.laps) if self.laps else None
+
+    @property
+    def last(self):
+        return self.laps[-1] if self.laps else None
+
+    def lines(self, now):
+        """Text for the screen: time / lap count / lap times."""
+        return [f"TIME {fmt_time(self.elapsed(now))}",
+                f"LAPS {len(self.laps)}   lap {fmt_time(self.current(now))}",
+                f"last {fmt_time(self.last)}   best {fmt_time(self.best)}"]
+
+    def draw(self, img, now):
+        """Time and laps, top right of a frame (in place; any size)."""
+        h, w = img.shape[:2]
+        k = max(0.45, w / 1280 * 0.9)
+        for i, text in enumerate(self.lines(now)):
+            (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, k, 2)
+            org = (w - tw - int(12 * k), int((32 + 30 * i) * k))
+            cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, k, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, k, (60, 230, 255), 2, cv2.LINE_AA)
+        return img
 
 
 class RaceRecorder:
@@ -100,11 +211,20 @@ class RaceRecorder:
         original.release()
         overlay_video.release()
 
-    def close(self):
-        """Finish writing (the frames still queued too)."""
+    def close(self, laps=None):
+        """Finish writing (the frames still queued too), and the lap times if any."""
         self._queue.put(None)
         self._thread.join()
-        print(f"Race saved: {self.dir} ({self.frames} frames)")
+        if laps:
+            with open(self.dir / "laps.csv", "w", newline="") as f:
+                log = csv.writer(f)
+                log.writerow(["lap", "lap_time", "total_time"])
+                total = 0.0
+                for i, t in enumerate(laps, 1):
+                    total += t
+                    log.writerow([i, f"{t:.2f}", f"{total:.2f}"])
+        print(f"Race saved: {self.dir} ({self.frames} frames"
+              + (f", {len(laps)} laps, best {fmt_time(min(laps))})" if laps else ")"))
 
 
 def real_lane_follower(width, height, fps):
@@ -126,6 +246,8 @@ class Autopilot:
         self.ctl, self.size, self.number, self.time = None, None, None, None
         self.wheel, self.speed = 50.0, 0.0
         self.race, self.race_start = None, None     # recording of the current race
+        self.timer = LapTimer()                       # race time and laps
+        self.in_race = False                          # autonomous race running (TAB)
 
     def update(self, frame, number, auto, limit, manual):
         """New frame: look for the lane. Returns the command for the car: the follower's
@@ -162,15 +284,22 @@ class Autopilot:
             self.race_start = now
         overlay = self.ctl.annotate(frame.copy(), draw_text=False)
         draw_controls(overlay, self.wheel, self.speed)
+        self.timer.draw(overlay, now)
         self.race.add(now - self.race_start, frame, overlay, self.wheel, self.speed)
 
     def end_race(self):
+        if self.in_race:                    # an autonomous race ended: its clock stops
+            self.timer.stop(time.monotonic())
+            self.in_race = False
         if self.race:
-            self.race.close()
+            self.race.close(self.timer.laps)
             self.race = None
 
     def start(self):
         self.end_race()                 # a new TAB is a new race
+        self.timer.reset()              # ...with its own time and laps
+        self.timer.go(time.monotonic())
+        self.in_race = True
         if self.ctl:
             self.ctl.resume()           # keeps the memory of where the line was
             self.ctl.wheel = 50.0       # the wheel rate limit starts from straight
@@ -236,6 +365,12 @@ def _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, thr
                 return
             if ev.key == pg.K_SPACE:
                 estop = not estop
+            elif ev.key == pg.K_l or ev.scancode == pg.KSCAN_L:   # crossed the start line (any keyboard language)
+                t = pilot.timer.lap(time.monotonic())
+                if t is not None:
+                    print(f"Lap {len(pilot.timer.laps)}: {fmt_time(t)}")
+            elif ev.key == pg.K_BACKSPACE:              # time and laps back to zero
+                pilot.timer.reset()
             elif ev.key == pg.K_TAB:
                 auto = not auto
                 if auto:
@@ -269,6 +404,8 @@ def _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, thr
         had_video = has_video
         frame, number = link.latest()
         wheel, speed = pilot.update(frame if has_video else None, number, auto, limit, (wheel, speed))
+        if abs(speed) > 0 and pilot.timer.start is None:   # manual driving: the clock starts moving
+            pilot.timer.go(time.monotonic())
         link.drive(wheel, speed, trim)
 
         # ---- draw
@@ -285,6 +422,12 @@ def _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, thr
                     pilot.ctl.annotate(small, draw_text=False)
                 view, view_key = to_surface(pg, small), (number, W, H)
             screen.blit(view, ((W - view.get_width()) // 2, (area_h - view.get_height()) // 2))
+            vx = (W + view.get_width()) // 2                 # time and laps: top right of the view
+            for i, text in enumerate(pilot.timer.lines(time.monotonic())):
+                img = (big if i == 0 else font).render(text, True, (255, 230, 60))
+                box = img.get_rect(topright=(vx - 10, 10 + i * 28 + (0 if i == 0 else 6)))
+                pg.draw.rect(screen, (22, 22, 26), box.inflate(12, 6), border_radius=4)
+                screen.blit(img, box)
 
         message = None
         if estop:
@@ -309,8 +452,8 @@ def _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, thr
         info = font.render(f"{mode}   limit {limit}%  trim {trim:+d}", True,
                            (255, 220, 60) if auto else (235, 235, 235))
         screen.blit(info, (W - 12 - info.get_width(), y + 28))
-        screen.blit(font.render("TAB autonomous  UP/DOWN speed  LEFT/RIGHT steer  1-9,0 limit  "
-                                ", . trim  SPACE stop  ESC quit",
+        screen.blit(font.render("TAB auto  UP/DN speed  LT/RT steer  1-0 limit  , . trim  "
+                                "L lap  BKSP reset time  SPACE stop  ESC quit",
                                 True, (170, 170, 180)), (12, y + 50))
         pg.display.flip()
 

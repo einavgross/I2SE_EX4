@@ -30,6 +30,7 @@ class CarLink:
         self.codec = self.source = self.error = None
         self.packets = 0                        # UDP video packets received
         self.assembler = P.FrameAssembler()
+        self.gate = P.DamageGate()              # no smeared pictures after a lost frame
         self._frame, self._frame_no = None, 0
         self._times = deque(maxlen=30)          # arrival times of the last frames
         self._last_reply = self._last_frame = float("-inf")
@@ -83,7 +84,8 @@ class CarLink:
         if self.error:
             return self.error
         if self.has_video:
-            return f"CONNECTED  {self.source} {self.codec}  {self.fps:.0f} fps"
+            held = f"  {self.gate.held} damaged held back" if self.gate.held else ""
+            return f"CONNECTED  {self.source} {self.codec}  {self.fps:.0f} fps{held}"
         if self.connected:
             return "Car found, waiting for video (see README 4.7 if this stays)"
         if self.on_car_network():
@@ -176,6 +178,9 @@ class CarLink:
                 frame = self.assembler.feed(data)
                 if frame is None:
                     continue
+                now = time.monotonic()
+                show = self.gate.frame(self.assembler.frame_no, self.assembler.dropped,
+                                       P.is_keyframe(frame, codec or "h264"), now)
                 found = P.detect_codec(frame)
                 if found and found != codec:    # first keyframe: now we know how to decode
                     codec = self.codec = found
@@ -185,10 +190,11 @@ class CarLink:
                 if decoder is None:
                     continue
                 try:
-                    for picture in decoder.decode(av.Packet(frame)):
-                        self._publish(picture, "UDP")
+                    for picture in decoder.decode(av.Packet(frame)):   # always decode: the
+                        if self.gate.picture(show):                     # next frames need it
+                            self._publish(picture, "UDP")
                 except av.FFmpegError:
-                    pass                        # damaged frame, the next keyframe repairs it
+                    self.gate.damage(now)       # damaged frame, the next keyframe repairs it
 
     def _rtsp_loop(self):
         """Older cars (6401): only used when no UDP video arrives."""

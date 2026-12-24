@@ -225,6 +225,8 @@ You can also start the program first and connect the Wi-Fi later. To practise wi
 | `←` / `→` | Steer. The wheel springs back to center. |
 | `1` … `9`, `0` | Speed limit 10 % … 90 %, 100 % (starts at 20 %). Also the autonomous speed. If the car does not move at 20 %, press `3`. |
 | `,` / `.` | Steering trim, if the car does not drive straight |
+| `L` | Lap: press as the car crosses the start line. Counts the laps and the lap times. Works with any keyboard language. |
+| `BACKSPACE` | Race time and laps back to 0 |
 | `SPACE` | Emergency stop on/off. The speed goes back to 0. |
 | `ESC` | Quit (stops the car) |
 
@@ -234,7 +236,7 @@ The car is also told to stop, and the speed goes back to 0, when the window lose
 - the **dashed middle line**, drawn in **yellow**: the line it follows;
 - the **left limit** (blue) and the **right limit** (red): the solid lines. Each is placed left or right by its distance from the dashed line, about half a lane, measured at right angles to the line. The lane width is learned while driving.
 
-It follows the dashed line only when at least 2 dashes are linked (a lone dark blob is often noise), and the wheel turns at most 300 %/s. If the dashes disappear for a moment (blur, glare, a worn dash), it keeps the car half a lane in from the limits (`FOLLOW LIMITS`, up to 1.5 s). If the line is lost for more than 0.3 s it **stops** (`LOST - STOPPED`) and continues by itself when the line is seen again. It does not search on the real car: searching relies on dead reckoning from the commands, which is wrong for the real car. In curves it slows to 80 % of the speed limit.
+It follows the dashed line only when at least 2 dashes are linked (a lone dark blob is often noise), and the wheel turns at most 300 %/s. If the dashes disappear for a moment (blur, glare, a worn dash), it keeps the car half a lane in from the limits (`FOLLOW LIMITS`, up to 1.5 s). If the line is lost for more than 0.8 s it **stops** (`LOST - STOPPED`) and continues by itself when the line is seen again. It does not search on the real car: searching relies on dead reckoning from the commands, which is wrong for the real car. In curves it slows to 80 % of the speed limit.
 
 The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top of [run_car.py](run_car.py)) were measured on the races of 2026-12-16 (pink mat): camera tilt -1.5°, dashes every 4–8 cm, lane ~18 cm.
 
@@ -248,6 +250,91 @@ The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top 
 | Camera tilt calibrated on the recorded videos (+1.6°); the live camera points higher. | Tilt -1.5°, measured from the races (lane limits parallel). |
 | 30 % was ~30–45 cm/s (up to 60): too fast for the low camera and the video delay; it crossed the mat in 2 s. | Starts at 20 %, 80 % of that in curves. |
 
+**Smoother steering, same speed in turns** (from the races of 2026-12-16 20:44, the best so far, and 2026-12-20). The wheel jerks came from three places: a misread dash or limit moving the target by 20–50° in one frame, `FOLLOW LIMITS` taking one limit for the other (the target flipped from +49° to -38°), and the derivative term amplifying dash noise. Most stops came at full right lock: in a tight turn the line leaves the view for a moment. Instead of slowing the wheel or the car (which made the turns too slow), the target is filtered:
+
+| Setting (`LIVE_CONTROLLER`) | What it does |
+|---|---|
+| `target_jump_deg=8`, `limits_jump_deg=4` | The target angle moves at most 8° per frame (4° on the limits). A misread is absorbed; a real curve passes in a few frames. |
+| `limits_max_dev_deg=15` | A limits target more than 15° from where the car is steering is not trusted. |
+| `d_tau_s=0.1` | The derivative term is low-passed. |
+| `speed_rate=20` | The speed changes at most 20 %/s (still 80 % of the limit in curves). |
+| `hold_s=0.8` | Line lost: keep the last wheel for 0.8 s (was 0.3 s) before stopping. |
+
+Replaying three races, the wheel jerk dropped by 40 %, wheel jumps over 10 % per frame by 50–60 %, and full-lock frames by up to half, at the same speed. In the simulator (20 fps, 0.25 s delay, a normal and a tighter track, 20–30 %) it drives the same laps as before, with no line crossed. Time filtering of the target was tried and dropped: its lag made the car leave a tight track at 30 %. The checks are in `tests/test_smoothing.py`.
+
+**Damaged video.** In the race of 2026-12-21 14:46 the car left the track in a left turn that it drove perfectly 15 s later. A video frame was lost on the Wi-Fi. H.264 builds each frame on the ones before it, so the next 0.4 s of pictures were smeared: shifted blocks, whose edges the follower read as dashes. They pulled the wheel from 12 % back to 33 % in the middle of the turn. When the clean picture came back, the line was out of view, and the car held the straightened wheel for 0.8 s and drove over the outer line. Three defences:
+
+| Where | What it does |
+|---|---|
+| Receiver (`DamageGate` in [car/protocol.py](car/protocol.py)) | After a lost or incomplete frame, or a decoder error, the pictures are decoded but not shown to the controller until the next keyframe (one a second on the car). The car keeps its last command meanwhile. After 1.2 s without a keyframe the pictures are let through anyway. The status line counts the pictures held back. |
+| Lost hold (`hold_peak_s=0.3`) | When the line has been lost for more than 0.1 s, the car keeps the hardest turn of the last 0.3 s on the side it is turning, not the last wheel. A misread just before the loss cannot straighten it in a turn. |
+| Dash chain (`fan_back_cm=1.0`) | A chain of dashes that comes back toward the car by more than 1 cm is not the lane line, and is not followed. In that race the block edges made such chains. |
+
+Allowing longer dashes (10 cm instead of 8) was also tried: the dashes seen across the view in that turn measure 8–10 cm. It was dropped: those dashes were also too far ahead to start a line, and on the other races it doubled the frames at full lock. The checks are in `tests/test_damaged_video.py`.
+
+**Where the dashed line can be.** In the race of 2026-12-21 20:36 (new track), the car lost the dashed line in the middle of a left turn. It then followed two small pieces of the outer limit line, which ran across in front of it, drove straight off the mat, and then followed lines on the floor. The car always follows the dashed middle line, and it now looks for it only where it can be:
+
+| Setting (`LIVE_CONTROLLER`) | What it does |
+|---|---|
+| `start_max_right_cm=18` | While the line is being followed (seen in the last second), its first dash must be within 18 cm of the car's axis. 12 cm was tried: it lost real lines in turns. |
+| `dash_max_right_cm=25` | While following, dashes more than 25 cm to the side are ignored (other loops of the track). At the start, or after the line was lost for more than a second, the whole width is searched: a car put down at an angle sees the line far to the side, and would otherwise never start. |
+| `mat_hsv` | Dashes count only on the pink mat. Lines and seams on the floor beyond the track are ignored. |
+| `cross_max_deg=60` | A line of only 2 small dashes (under 1.6 cm²) running more than 60° across the car is a solid line broken into pieces, and is not followed. The pieces in that race were ~1 cm² and ran at 76–90°. Real dashes in a hairpin are larger, or there are 3 or more of them. |
+
+Replaying that race, the car no longer follows the limit line or the floor. It drives between the limits and keeps the turn when the line is lost. On the other races the wheel jerk is unchanged or lower, and the car now stops in the frames where no mat is in view, instead of following marks on the floor. In the simulator (both tracks, 20–30 %, three starts) it drives the same laps, with no line crossed. The checks are in `tests/test_dash_rules.py`.
+
+**Lane topology and robust curve fitting.** All tuning constants for this are in [controller/tuning.py](controller/tuning.py) (`PERCEPTION`).
+
+| Check | What it does |
+|---|---|
+| Topology | On every scanline across the lane: left limit < dashed line < right limit. A limit with more than 20 % of its points on the wrong side of the dashed line (it crosses or folds over it) is dropped. |
+| Folded lines | A line whose heading turns more than 8° per cm in total (zigzag, folded back) is rejected. Good lines in the races: 99 % under 4.7°/cm. |
+| Robust fit | The dashed line is fitted with a degree-2 curve along its length, with the Huber loss, so one dash off the line barely moves it. The car steers by the fitted curve, only over the dashes seen (no extrapolation). |
+| Curvature bound | A fitted line sharper than a 8 cm radius is not the lane: the car turns no tighter than ~10 cm. Good lines: 99 % under 0.09 /cm. |
+| Faint dashes | Far, blurred dashes on a bright part of the mat are not dark enough for the global threshold, and the line was lost just before a sharp corner. Blobs darker than 80 % of the mat around them (4 cm) are added as extra dashes, in their own mask, so they never merge with the other dashes or lines. |
+| Sharp corners | Dashes are linked with at most 40° of turn, but at the ~90° corners the line turns ~45° per dash, so the chain stopped at the corner and pointed straight on. When no dash continues a line of 2+ dashes, the next one may turn up to 60°, if it is within 9 cm and a full-size dash (≥ 1.6 cm²; pieces of the solid lines are ~1 cm²). |
+| Jump | Compared over the first 12 cm of the new line only: a jump to another line moves all of it, while a corner coming into view bends away further on. A line more than 8 cm from the last accepted one (moved with the car's estimated motion, checked for 0.15 s) is a jump to another line, and is rejected. Comparing without the car's motion rejected real lines at speed. |
+
+Replaying four races, the frames at full lock dropped by 40–50 % and the wheel jerk rose by about 10 %. In the simulator (both tracks, 20–30 %, three starts) it drives the same laps, with no line crossed. Using the fit only for the checks, while steering by the raw dashes, made the car leave the tight track at 30 %. The checks are in `tests/test_lane_topology.py`.
+
+**Curvature-aware steering and speed.** The constants are in [controller/tuning.py](controller/tuning.py) (`CONTROL`).
+
+| Part | What it does |
+|---|---|
+| Pure pursuit | The car steers by the curvature of the arc from the car to the look-ahead point on the fitted line: κ = 2 sin α / L, with L kept within 22–30 cm. A nearer point would swing the wheel for a small sideways error; a farther one (the chain starts beyond the look-ahead, for example after a yawed start) would steer too little. |
+| κ filter | κ is low-passed (EMA, 0.03 s). In one frame it may move at most 0.04 /cm, or 0.005 /cm while following the solid lines. A real sharp corner moves κ by 0.02–0.03 per frame, so it passes. |
+| Slew rate | The wheel moves at most 15 % per frame (and still at most 300 %/s). |
+| Speed | v = clip(v_max / (1 + 10 · \|κ\|), v_min, v_max), with v_min = 80 % of the limit. At a 30° target this reaches v_min, like the old rule. With 2–4 the car took the corners too fast, and the simulator left the track at 30 %. |
+
+Replaying four races, the wheel jerk dropped by 7–24 % compared with step 1. In the simulator (both tracks, 20–30 %, three starts), no line is crossed. A longer EMA (0.05 s) made the simulator swing at 30 %. The tests are in `tests/test_curvature_control.py`.
+
+**When the line is lost: a held estimate, then a safe stop.** The constants are in [controller/tuning.py](controller/tuning.py) (`STATE`), and the filter is in [controller/lane_state.py](controller/lane_state.py).
+
+| Part | What it does |
+|---|---|
+| Kalman filter | Tracks where the line is, 12 cm ahead of the rear axle: its sideways offset e_y and its heading e_psi. Each frame it is predicted from the steering and speed sent and the line's last curvature, then corrected by the fitted line. A measurement far from the estimate (more than 4 sigma) is ignored for up to 2 frames. |
+| Hold | With no line in view, the car keeps driving along the filter's held line (drawn in orange). Its uncertainty, trace(P), grows each frame. |
+| Stop | `LOST - STOPPED` (Speed 0) when trace(P) > 150 for 3 frames in a row, about 1 s after the loss (`high_uncertainty`), or at once when less than 30 % of the view near the car is the pink mat (`off_track`). On the mat that share is 64 % or more; off it, 0 %. |
+| Re-acquire | The wheel moves from the held value to the new one over 0.2 s, on top of the slew limits. |
+| Reason | The reason is shown on the overlay (`LOST: no_center`, `LOST: low_conf`, `LOST - STOPPED: high_uncertainty` / `off_track`) and printed on the console when it changes. `no_center`: no dashed line in view. `low_conf`: a line was found but failed the checks. |
+
+Replaying six races, the wheel jerk dropped on five of them and the frames at full lock on five. In the simulator (both tracks, 20–30 %, three starts), no line is crossed. Measuring the line at the rear axle instead of 12 cm ahead made the simulator cross lines: a line seen at a steep angle, extended back to the axle, gave offsets of 45 cm. The tests are in `tests/test_lane_state.py`.
+
+**Safe recovery** (`RECOVERY` in [controller/tuning.py](controller/tuning.py)). In race 2026-12-22 00:24 the car lost the line in a sharp right curve while it crossed the line at a steep angle. Extended to 12 cm ahead, those lines put the held line 24 cm to the left, so the car swung left (wheel 70 → 13), then back. It also came back to full speed on the first frame it saw a line again.
+
+| Part | What it does |
+|---|---|
+| Turn hold | While lost, the wheel holds its smoothed value from just before (0.15 s), going back toward straight only slowly (time constant 1.5 s). The Kalman filter still decides when to stop. |
+| Hysteresis | After a loss, Speed stays at v_min (the curve speed) until the line has been seen on 4 frames in a row. |
+| Steep lines | A line more than 60° across the car does not update the filter (its uncertainty goes back to one measurement's: the line is in view). A held line that leaves the view is not drawn. |
+| Tightening turn | Races 2026-12-22 00:51 and 01:03: at sharp corners next to the mat edge the line leaves the view while the turn is still tightening, and the smoothed wheel (~72) was too little. The hold takes the hardest turn of the last 0.3 s instead (same side, ~85–90), keeps it for 0.4 s, then eases off as above. |
+| Wide view on the turning side | While the smoothed wheel is more than 20 from straight, dashes up to 40 cm and chain starts up to 30 cm to that side are accepted (instead of 25 / 18 cm). The other side stays narrow. In race 01:03 at 0:16 this finds the line far to the right again, where the car had stopped. |
+| Outliers | Rejected: a chain that comes back toward the car by more than 3 cm, and for at most 2 frames in a row, a line whose target is nearer than the view or flips to the other side by more than 45°. |
+
+Replaying seven races, the wheel jerk dropped on all of them, the big wheel steps (more than 10 % per frame) by about half, and the frames at full lock from 109 to 12 on the 2026-12-16 race. In the simulator (both tracks, 20–30 %, three starts), no line is crossed.
+
+**Race time and laps.** The race time is shown at the top right of the window and in `overlay.mp4`, with the number of laps, the current lap time, and the last and best lap times. It starts with `TAB` (each `TAB` is a new race), or when driving by hand, with the first move. It stops when the race ends. The car has no map, so a lap is counted by pressing `L` as it crosses the start line.
+
 **Races are saved.** Every race, from `TAB` until autonomous mode ends (`TAB`, an arrow key, `SPACE`, lost video or `ESC`), is saved to `races/<date_time>/`:
 
 | File | Content |
@@ -255,6 +342,7 @@ The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top 
 | `original.mp4` | the camera video |
 | `overlay.mp4` | the same with the lane lines and the Wheel % / Speed % sent |
 | `commands.csv` | `time, frame, wheel, speed`, one row per camera frame |
+| `laps.csv` | `lap, lap_time, total_time`, if laps were counted with `L` |
 
 `--demo` races are not saved (it is not the real car). `races/` is not uploaded to git (videos are large); copy the races you want to keep or hand in.
 
@@ -265,6 +353,23 @@ The live camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER` at the top 
 | "UDP port 1234 is busy" | Close the other program that shows the car's video. |
 
 In code: `link = CarLink().start()`, then `frame, number = link.latest()` and `link.drive(wheel, speed)` ([car/link.py](car/link.py)). Wheel and Speed use the same percent scale as the simulator. The protocol is described in [car/protocol.py](car/protocol.py).
+
+### 4.8 Benchmarks
+
+Two scripts score the real car's lane follower (the settings in [controller/tuning.py](controller/tuning.py)). Run them before a race, and after every change to the lane math.
+
+```bash
+python benchmark_sim.py                       # simulator: 4 tracks x 20/30 % x 3 starts, 60 s each (~2-3 min)
+python benchmark_races.py --since 2026-12-22  # replay the recorded races in races/
+```
+
+**`benchmark_sim.py` (SRS FR-27)** drives the simulator made like the real car (low camera, pink mat, 18 cm lane, 0.25 s delay). The tracks are `default`, `oval`, `small` (the default track at 80 %) and `corners` (90° corners both ways, 10 cm radius, about the tightest the car can turn). Each run starts centred, or 5 cm off at 30° on either side. It reports laps, off-track events, the mean distance from the lane centre, and how often the line was LOST or the car stopped. A run **passes** with at least one lap and no off-track event. The exit code is 1 if any run fails. Options: `--tracks`, `--speeds`, `--seconds`.
+
+**`benchmark_races.py` (SRS FR-28)** replays every recorded race (`races/<date_time>/original.mp4`) through the lane follower, with the real time between frames and the race's speed limit. Per race it reports how often the line was LOST or the car stopped, frames at full lock, wheel jerk, and `match %`: how often the replay sends the same wheel as the car really got (100 % = this is the code that drove that race). With `--compare NAME=VALUE` it replays again with a setting changed and counts the frames where the wheel differs by more than 15 %. A replay is open loop: the video does not change when the commands do, so compare the decisions on the same pictures, not where the car would have gone.
+
+Both accept `--set NAME=VALUE` to change a lane follower attribute, e.g. `--set lookahead=26.0`. Results are also saved to `runs/benchmark_*.csv`.
+
+The simulator draws clean dashes, so it does not show everything that goes wrong on the real mat (dashes missing or blurred in sharp corners). The race replays do. The two together are the benchmark.
 
 ---
 
