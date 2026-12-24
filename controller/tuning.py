@@ -106,6 +106,22 @@ CONTROL = dict(
     # v_min at a 30 deg target, like the old rule; 2-4 took the corners too fast (the
     # simulator left the track at 30 %).
     k_kappa=10.0,
+    # Straights: the car zigzagged (race 2026-12-24 22:36: wheel +-20 %, every ~1.2 s). It
+    # reacts straight_delay_s late (0.16 s + 0.05 s for the servo), and on a straight, where
+    # it drives faster, it turns 4.2 deg/s per 1 % of wheel (2.4 in corners), so every error
+    # was corrected twice. There it aims from where the commands already sent will have
+    # taken it. All measured in that race: the wheel that really drives straight is 42.5 %.
+    straight_delay_s=0.21,
+    straight_yaw_gain=4.2,
+    straight_wheel=42.5,
+    straight_cms=30.0,
+    # What counts as a straight: the line is seen straight_reach_cm or further and bends less
+    # than this over all of it (fully on / off, deg), and the wheel stayed within this of
+    # straight for the last 6 frames (fully on / off, %). Otherwise nothing changes: in the
+    # corners the car steers exactly as in that race.
+    straight_reach_cm=30.0,
+    straight_bend_deg=(10.0, 22.0),
+    straight_wheel_max=(22.0, 28.0),
 )
 
 

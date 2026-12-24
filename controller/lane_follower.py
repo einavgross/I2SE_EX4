@@ -111,6 +111,10 @@ class LaneFollower:
                  line_memory_s=None, line_memory_reach_cm=8.0, line_memory_tol_cm=4.0,
                  across_start_cm=None, across_deg=60.0,
                  solid_piece_cm=None, solid_min_cm=12.0, follow_seen_s=None, follow_seen_cm=2.5,
+                 # calm steering on straights (real car; tuning.py CONTROL)
+                 straight_delay_s=None, straight_bend_deg=(10.0, 22.0), straight_reach_cm=30.0,
+                 straight_yaw_gain=4.2, straight_wheel=42.5, straight_cms=30.0, straight_gain=1.0,
+                 straight_wheel_max=(22.0, 28.0),
                  # covariance-gated hold when the line is lost (real car; tuning.py STATE)
                  p_max=None, p_max_frames=3, tau_track=None, track_near_cm=25.0, blend_s=0.0,
                  kf_q=(5.0, 100.0), kf_q_lost=(20.0, 150.0), kf_r=(2.0, 25.0), kf_gate=16.0,
@@ -167,6 +171,10 @@ class LaneFollower:
         self.delta_u_max, self.k_kappa = delta_u_max, k_kappa
         self.pursuit_min_l, self.pursuit_max_l = pursuit_min_l_cm, pursuit_max_l_cm
         self.extend_short_line = extend_short_line
+        self.straight_delay, self.straight_bend = straight_delay_s, straight_bend_deg
+        self.straight_reach, self.straight_yaw_gain = straight_reach_cm, straight_yaw_gain
+        self.straight_wheel, self.straight_cms = straight_wheel, straight_cms
+        self.straight_gain, self.straight_wheel_max = straight_gain, straight_wheel_max
         self.line_memory, self.line_memory_reach, self.line_memory_tol = \
             line_memory_s, line_memory_reach_cm, line_memory_tol_cm
         self.across_start, self.across_deg = across_start_cm, across_deg
@@ -223,6 +231,8 @@ class LaneFollower:
         self._mem, self._mem_age = None, math.inf     # last long line seen, odometry frame
         self.rejected = None                          # why the last line was not followed
         self._recent = deque()                        # (time, wheel) while following
+        self._sent = deque(maxlen=20)                 # (dt, wheel, speed) sent, newest last
+        self.straightness = 0.0                       # 1 = driving on a straight, 0 = not
         self._clock = 0.0
         self.kf.reset()                               # step 3: held estimate of the line
         self.reason = None                            # why the line is not followed
@@ -788,6 +798,7 @@ class LaneFollower:
         self._frame = frame
         self.held = None
         self._mem_age += self.dt
+        self._sent.append((self.dt, *self.last_cmd))
         if self.blind_turn is not None:
             self.turn_meter.push(frame)
         found, wrong_way, turned = self._observe(frame)
@@ -1035,6 +1046,44 @@ class LaneFollower:
             fwd, right = pts[k]
         return float(fwd), float(right)
 
+    def _calm_on_straights(self, pts, fwd, right, state):
+        """On a straight, aim from where the car will be when the commands already sent have
+        worked (straight_delay s), not from where the picture shows it. Otherwise each turn
+        back to the line is steered twice, and the car zigzags (race 2026-12-24 22:36: +-20 %
+        wheel every 1.2 s). Only on a clearly straight line seen far ahead; as soon as it
+        bends anywhere in view, the aim is the usual one, so corners are driven as before."""
+        now = 0.0
+        if state == "FOLLOW" and len(pts) >= 2 and np.hypot(*pts[-1]) >= self.straight_reach:
+            line, _ = self._resample(pts, 3.0)
+            if len(line) >= 4:
+                h = np.degrees(np.unwrap(np.arctan2(*np.diff(line, axis=0).T[::-1])))
+                lo, hi = self.straight_bend
+                now = float(np.clip((hi - np.ptp(h)) / (hi - lo), 0.0, 1.0))
+        # Not in or just out of a corner: the wheel was near straight for the last ~0.3 s.
+        lo, hi = self.straight_wheel_max
+        used = max((abs(w - self.straight_wheel) for _, w, _ in list(self._sent)[-6:]), default=0.0)
+        now *= float(np.clip((hi - used) / (hi - lo), 0.0, 1.0))
+        # Off at once, on over ~0.15 s: the car must be settled on the straight.
+        self.straightness = min(now, self.straightness + self.dt / 0.15)
+        if self.straightness <= 0.0:
+            return fwd, right
+        turn, ahead, left = 0.0, 0.0, self.straight_delay
+        for dt, wheel, speed in reversed(self._sent):
+            step = min(dt, left)
+            if speed > 0:
+                turn += self.straight_yaw_gain * (wheel - self.straight_wheel) * step
+                ahead += self.straight_cms * step
+            left -= step
+            if left <= 0:
+                break
+        a = math.radians(turn)
+        x, y = ahead * math.cos(a / 2), ahead * math.sin(a / 2)
+        d = pts - (x, y)
+        c, s = math.cos(a), math.sin(a)
+        f, r = self._lookahead_point(np.column_stack([d[:, 0] * c + d[:, 1] * s, -d[:, 0] * s + d[:, 1] * c]))
+        k = self.straightness
+        return fwd + k * (f - fwd), right + k * (r * self.straight_gain - right)
+
     def _remembered(self, pts):
         """Line memory for sharp corners: the line seen reaching well past the look-ahead
         is remembered (odometry frame). While the camera sees only a short piece of it, for
@@ -1133,6 +1182,8 @@ class LaneFollower:
         if aim is None:
             aim = self._extended(pts) if self.extend_short_line else pts
         fwd, right = self._lookahead_point(aim)
+        if self.straight_delay is not None:
+            fwd, right = self._calm_on_straights(pts, fwd, right, state)
         self.target = (fwd, right)
         raw = math.degrees(math.atan2(right, max(fwd, 1e-6)))     # + = target to the right
         if self.kappa_tau is None:
