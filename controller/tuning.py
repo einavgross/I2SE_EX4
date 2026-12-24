@@ -53,6 +53,17 @@ PERCEPTION = dict(
     # good races only 0.24 % of the followed lines looked like that.
     across_start_cm=28.0,
     across_deg=60.0,
+    # Ceiling lamps mirrored in the black border line cut it into dash-size pieces, and the
+    # car followed them off the mat (race 2026-12-24 00:32, twice at the same corner; the
+    # track lay the other way round than in the good races, facing the row of lamps).
+    # Blobs that go on within solid_piece_cm where a solid line (solid_min_cm or longer)
+    # ends are pieces of it, not dashes. Real dashes are half a lane (9 cm) beside it.
+    solid_piece_cm=7.0,
+    solid_min_cm=12.0,
+    # The next dash: one within follow_seen_cm of the middle line seen in the last
+    # follow_seen_s comes before one that only lies straighter ahead.
+    follow_seen_s=0.25,
+    follow_seen_cm=2.5,
 )
 
 
@@ -164,4 +175,14 @@ RECOVERY = dict(
     turn_wide_dash_cm=40.0,
     turn_wide_start_cm=30.0,
     turn_wide_min=20.0,
+    # Lost in such a turn: finish it blind. Instead of stopping when p_max is reached (~0.8 s),
+    # go on at the held wheel until the car has turned blind_turn_deg since the line was
+    # lost, measured from the room in the picture, or blind_turn_max_s at most. Off the mat it
+    # still stops at once. In eight good races 95 % of the lines lost in a turn were found
+    # again within 113 deg; with a weak battery the car got only ~40 deg in 0.8 s.
+    blind_turn_deg=120.0,
+    blind_turn_max_s=4.0,
+    # Turning slower than this on average (deg/s): the car is stuck, or the walls show nothing
+    # to measure the turn by. Then it stops as before. The slowest real U-turn was 47 deg/s.
+    blind_turn_min_rate=15.0,
 )

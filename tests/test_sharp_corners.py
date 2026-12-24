@@ -142,3 +142,53 @@ def test_far_line_across_is_allowed_when_not_tracking():
     across = [[31.0, -1.0], [32.0, 2.0], [33.0, 10.0], [34.0, 16.0]]
     _detect(ctl, across, tracking=False)
     assert ctl.rejected != "far_across"
+
+
+# ------------------------------------------------- border line cut up by mirrored lamps
+def _mat_with(ctl, solids=(), dashes=()):
+    """A picture of the pink mat with these lines on it, seen by the live camera (ground cm)."""
+    import cv2
+    img = np.full((360, 640, 3), (180, 105, 255), np.uint8)
+    for line, width in [(s, 1.0) for s in solids] + [(d, 1.0) for d in dashes]:
+        line = np.asarray(line, float)
+        d = np.gradient(line, axis=0)
+        n = np.column_stack([-d[:, 1], d[:, 0]]) / np.hypot(*d.T)[:, None] * width / 2
+        poly = np.vstack([line + n, (line - n)[::-1]])
+        cv2.fillPoly(img, [np.round(ctl._ground_to_image(poly)).astype(np.int32)], (20, 20, 20))
+    return img
+
+
+def _piece(a, b, n=6):
+    return np.column_stack([np.linspace(a[0], b[0], n), np.linspace(a[1], b[1], n)])
+
+
+DASHES = [_piece((f, 0.0), (f + 3.2, 0.0)) for f in (14.0, 20.0, 26.0, 32.0)]
+BORDER = _piece((12.0, 9.0), (26.0, 9.0), 12)
+PIECES = [_piece((27.5, 9.0), (30.0, 9.0)), _piece((31.5, 9.0), (34.0, 9.0))]
+
+
+def test_pieces_of_a_cut_border_line_are_not_dashes():
+    ctl = _ctl()
+    img = _mat_with(ctl, [BORDER], DASHES + PIECES)
+    ctl.solid_piece = None
+    assert (ctl.find_dashes(img)[:, 1] > 6).sum() == 2   # before: taken for dashes
+    ctl.solid_piece = PERCEPTION["solid_piece_cm"]
+    found = ctl.find_dashes(img)
+    assert not (found[:, 1] > 6).any()
+    assert (np.abs(found[:, 1]) < 2).sum() >= 3          # the real ones are all still there
+    assert len(ctl.dash_areas) == len(found)
+
+
+def test_next_dash_is_the_one_on_the_line_seen_a_moment_ago():
+    """Race 2026-12-24 00:32 at 11.40 s: the line bends left, a border piece lies ahead."""
+    dashes = np.array([[16.0, 0.0], [22.0, -1.0], [25.0, -6.0], [27.0, -11.0], [28.0, 2.0]])
+    seen = np.array([[18.0, 0.0], [22.0, -1.0], [24.0, -3.5], [25.0, -6.0], [27.0, -11.0], [29.0, -17.0]])
+    ends = {}
+    for age in (0.05, 1.0):
+        ctl = _ctl()
+        ctl.since_dashes = 0.0
+        ctl.dash_areas = np.array([3.2, 2.1, 0.4, 0.3, 0.7])
+        ctl._mem, ctl._mem_age = ctl._to_odo(seen), age
+        ends[age] = ctl.chain(dashes)[-1].tolist()
+    assert ends[0.05] == [27.0, -11.0]                   # along the bend
+    assert ends[1.0] == [28.0, 2.0]                      # too old: straight ahead, as before
