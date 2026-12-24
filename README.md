@@ -354,6 +354,23 @@ Replaying seven races, the wheel jerk dropped on all of them, the big wheel step
 
 In code: `link = CarLink().start()`, then `frame, number = link.latest()` and `link.drive(wheel, speed)` ([car/link.py](car/link.py)). Wheel and Speed use the same percent scale as the simulator. The protocol is described in [car/protocol.py](car/protocol.py).
 
+### 4.8 Benchmarks
+
+Two scripts score the real car's lane follower (the settings in [controller/tuning.py](controller/tuning.py)). Run them before a race, and after every change to the lane math.
+
+```bash
+python benchmark_sim.py                       # simulator: 4 tracks x 20/30 % x 3 starts, 60 s each (~2-3 min)
+python benchmark_races.py --since 2026-12-22  # replay the recorded races in races/
+```
+
+**`benchmark_sim.py` (SRS FR-27)** drives the simulator made like the real car (low camera, pink mat, 18 cm lane, 0.25 s delay). The tracks are `default`, `oval`, `small` (the default track at 80 %) and `corners` (90° corners both ways, 10 cm radius, about the tightest the car can turn). Each run starts centred, or 5 cm off at 30° on either side. It reports laps, off-track events, the mean distance from the lane centre, and how often the line was LOST or the car stopped. A run **passes** with at least one lap and no off-track event. The exit code is 1 if any run fails. Options: `--tracks`, `--speeds`, `--seconds`.
+
+**`benchmark_races.py` (SRS FR-28)** replays every recorded race (`races/<date_time>/original.mp4`) through the lane follower, with the real time between frames and the race's speed limit. Per race it reports how often the line was LOST or the car stopped, frames at full lock, wheel jerk, and `match %`: how often the replay sends the same wheel as the car really got (100 % = this is the code that drove that race). With `--compare NAME=VALUE` it replays again with a setting changed and counts the frames where the wheel differs by more than 15 %. A replay is open loop: the video does not change when the commands do, so compare the decisions on the same pictures, not where the car would have gone.
+
+Both accept `--set NAME=VALUE` to change a lane follower attribute, e.g. `--set lookahead=26.0`. Results are also saved to `runs/benchmark_*.csv`.
+
+The simulator draws clean dashes, so it does not show everything that goes wrong on the real mat (dashes missing or blurred in sharp corners). The race replays do. The two together are the benchmark.
+
 ---
 
 ## 5. Project Roadmap
