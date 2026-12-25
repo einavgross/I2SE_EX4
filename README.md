@@ -225,7 +225,7 @@ You can also start the program first and connect the Wi-Fi later. To practise wi
 | `←` / `→` | Steer. The wheel springs back to center. |
 | `1` … `9`, `0` | Speed limit 10 % … 90 %, 100 % (starts at 20 %). Also the autonomous speed. If the car does not move at 20 %, press `3`. |
 | `,` / `.` | Steering trim, if the car does not drive straight |
-| `L` | Lap: press as the car crosses the start line. Counts the laps and the lap times. Works with any keyboard language. |
+| `L` | A lap by hand; from then on, laps are counted from this place. Normally not needed: laps are counted automatically. Works with any keyboard language. |
 | `BACKSPACE` | Race time and laps back to 0 |
 | `SPACE` | Emergency stop on/off. The speed goes back to 0. |
 | `ESC` | Quit (stops the car) |
@@ -333,7 +333,7 @@ Replaying six races, the wheel jerk dropped on five of them and the frames at fu
 
 Replaying seven races, the wheel jerk dropped on all of them, the big wheel steps (more than 10 % per frame) by about half, and the frames at full lock from 109 to 12 on the 2026-12-16 race. In the simulator (both tracks, 20–30 %, three starts), no line is crossed.
 
-**Race time and laps.** The race time is shown at the top right of the window and in `overlay.mp4`, with the number of laps, the current lap time, and the last and best lap times. It starts with `TAB` (each `TAB` is a new race), or when driving by hand, with the first move. It stops when the race ends. The car has no map, so a lap is counted by pressing `L` as it crosses the start line.
+**Race time and laps.** The race time is shown at the top right of the window and in `overlay.mp4`, with the number of laps, the current lap time, and the last and best lap times. It starts with `TAB` (each `TAB` is a new race), or when driving by hand, with the first move. It stops when the race ends. Laps are counted automatically, without a start line ([controller/lap_counter.py](controller/lap_counter.py)): a lap is done when the car is back where the race began. It has then turned one full circle more to one side, and the walls and furniture look as they did at the start. A lap shows up about 0.4 s after the car passes that place, with the time it really passed. If the walls cannot be seen, laps are counted by the turning alone, later and less exactly. `L` counts a lap by hand. The videos play at the frame rate the camera really delivered (~19 a second, not the nominal 25), so the clock in them runs at the right speed.
 
 **Races are saved.** Every race, from `TAB` until autonomous mode ends (`TAB`, an arrow key, `SPACE`, lost video or `ESC`), is saved to `races/<date_time>/`:
 
@@ -342,7 +342,7 @@ Replaying seven races, the wheel jerk dropped on all of them, the big wheel step
 | `original.mp4` | the camera video |
 | `overlay.mp4` | the same with the lane lines and the Wheel % / Speed % sent |
 | `commands.csv` | `time, frame, wheel, speed`, one row per camera frame |
-| `laps.csv` | `lap, lap_time, total_time`, if laps were counted with `L` |
+| `laps.csv` | `lap, lap_time, total_time`, if laps were driven |
 
 `--demo` races are not saved (it is not the real car). `races/` is not uploaded to git (videos are large); copy the races you want to keep or hand in.
 
