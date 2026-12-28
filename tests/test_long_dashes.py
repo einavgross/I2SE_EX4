@@ -13,14 +13,14 @@ from tests.test_sharp_corners import _ctl, _mat_with, _piece
 CORNER = np.array([[19.0, -3.0], [25.0, 7.0], [28.0, 20.0]])
 
 
-def _chain(lengths, dashes=CORNER, **settings):
+def _chain(lengths, dashes=CORNER, areas=3.0, **settings):
     ctl = _ctl()
     for k, v in settings.items():
         setattr(ctl, k, v)
     ctl.since_dashes = 0.0
     ctl.path = np.array([[19.0, -3.0], [25.0, -3.0]])    # until now it ran straight ahead
     ctl.dash_lengths = np.array(lengths, float)
-    ctl.dash_areas = np.full(len(dashes), 3.0)
+    ctl.dash_areas = np.broadcast_to(np.asarray(areas, float), len(dashes)).copy()
     return ctl.chain(np.asarray(dashes, float)).tolist()
 
 
@@ -98,3 +98,30 @@ def test_drives_a_sharp_track_with_long_dashes():
     assert laps == 0 and stopped                         # before: off at a corner
     laps, stopped, worst = _laps((7, 3.5))
     assert laps >= 1 and not stopped and worst < 13      # the middle of the car, cm
+
+
+# ------------------------------------------- the bend, or the border line straight ahead
+# Race 2026-12-27 18:20:47 at 4.71 s: the dashes of the bend, and border pieces at (33, -2), (33, -8).
+BEND = [[23.0, -2.0], [26.0, 3.0], [27.0, 7.0], [30.0, 17.0]]
+BORDER = [[33.0, -2.0], [33.0, -8.0]]
+
+
+def test_a_close_dash_of_the_bend_comes_before_the_border_straight_ahead():
+    dashes, lengths = BEND + BORDER, [4.0, 4.0, 4.0, 7.0, 7.5, 1.5]
+    assert _chain(lengths, dashes, near_turn=None) == [BEND[0], BORDER[0]]   # before: straight off
+    assert _chain(lengths, dashes) == BEND
+
+
+def test_a_long_link_never_skips_closer_dashes():
+    """Same race at 4.56 s: a long border piece 13 cm away was linked over small dashes."""
+    dashes = [[14.0, -1.0], [26.0, -1.0], [30.0, 4.0], [31.0, 10.0], [34.0, -11.0]]
+    lengths = [6.0, 6.0, 2.0, 3.0, 7.0]
+    areas = [1.0, 3.0, 0.8, 1.4, 4.6]                    # small ones, worn by the glare
+    assert _chain(lengths, dashes, areas, near_turn=None)[-1] == dashes[-1]
+    now = _chain(lengths, dashes, areas)
+    assert now[2] == dashes[2] and dashes[-1] not in now
+
+
+def test_on_a_straight_the_next_dash_still_comes_first():
+    dashes = [[18.0, -3.0], [24.0, -3.0], [30.0, -3.0], [22.0, 2.0], [27.0, 3.0]]
+    assert _chain([4.0] * 5, dashes) == dashes[:3]

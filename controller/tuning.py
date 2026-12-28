@@ -73,10 +73,17 @@ PERCEPTION = dict(
     long_link_cm=14.0,
     long_link_deg=75.0,
     long_link_from_cm=5.5,
+    # At a sharp corner a piece of the border line lies straight ahead, across the end of the
+    # straight. It was linked, 10 cm away, over the next dash of the bend, 6 cm away (race
+    # 2026-12-27 18:20). A dash within near_turn_cm that turns up to near_turn_deg comes
+    # first when it is closer than near_turn_ratio of the way to the one straight ahead.
+    near_turn_cm=7.0,
+    near_turn_deg=75.0,
+    near_turn_ratio=0.75,
     # The next dash: one within follow_seen_cm of the middle line seen in the last
     # follow_seen_s comes before one that only lies straighter ahead.
     follow_seen_s=0.25,
-    follow_seen_cm=2.5,
+    follow_seen_cm=3.0,
 )
 
 

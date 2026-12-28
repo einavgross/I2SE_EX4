@@ -113,7 +113,7 @@ class LaneFollower:
                  line_memory_s=None, line_memory_reach_cm=8.0, line_memory_tol_cm=4.0,
                  across_start_cm=None, across_deg=60.0,
                  long_dash_cm=None, long_link_cm=14.0, long_link_deg=75.0,
-                 long_link_from_cm=5.5,
+                 long_link_from_cm=5.5, near_turn_cm=None, near_turn_deg=75.0, near_turn_ratio=0.75,
                  solid_piece_cm=None, solid_min_cm=12.0, follow_seen_s=None, follow_seen_cm=2.5,
                  # calm steering on straights (real car; tuning.py CONTROL)
                  straight_delay_s=None, straight_bend_deg=(10.0, 22.0), straight_reach_cm=30.0,
@@ -185,6 +185,7 @@ class LaneFollower:
         self.solid_piece, self.solid_min = solid_piece_cm, solid_min_cm
         self.long_dash, self.long_link, self.long_link_deg = long_dash_cm, long_link_cm, long_link_deg
         self.long_link_from = long_link_from_cm
+        self.near_turn, self.near_turn_deg, self.near_turn_ratio = near_turn_cm, near_turn_deg, near_turn_ratio
         self.dash_lengths = None                        # cm, same order as the dashes
         self.follow_seen, self.follow_seen_tol = follow_seen_s, follow_seen_cm
         self.p_max, self.p_max_frames, self.tau_track = p_max, p_max_frames, tau_track
@@ -483,6 +484,15 @@ class LaneFollower:
             cosang = (v @ u) / np.maximum(L, 1e-9)
             ok = (L >= self.link[0]) & (L <= self.link[1]) & (cosang >= cos_max) & ~long
             ok[list(used)] = False
+            turn = np.zeros(len(dashes), bool)
+            if self.near_turn is not None:
+                # A corner: a dash close by, off to the side, comes before one much further
+                # that only lies straight ahead (a piece of the border line across the end).
+                turn = (L >= self.link[0]) & (L <= self.near_turn) & ~ok & \
+                    (cosang >= math.cos(math.radians(self.near_turn_deg)))
+                turn[list(used)] = False
+                if ok.any() and turn.any() and L[turn].min() < self.near_turn_ratio * L[ok].min():
+                    ok = turn
             if sharp is not None and not ok.any() and len(path) >= 2:   # only when the line
                 # would end here, and its direction is known (2+ dashes)
                 ok = (sharp[0] & (L >= self.link[0]) & (L <= self.link_sharp_cm) &
@@ -492,6 +502,8 @@ class LaneFollower:
                 ok = ((long | (wide & wide[last])) & (L >= self.link[0]) & (L <= self.long_link) &
                       (cosang >= math.cos(math.radians(self.long_link_deg))))
                 ok[list(used)] = False
+                if ok.any():                            # but never over closer dashes
+                    ok |= turn
             if seen is not None and seen[last]:
                 on = seen & (along > along[last]) & (L >= self.link[0]) & (L <= self.link[1])
                 on[list(used)] = False
