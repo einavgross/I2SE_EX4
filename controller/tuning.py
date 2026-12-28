@@ -9,6 +9,9 @@ in the follower's frame: fwd (ahead of the rear axle) and right.
 # Step 1 - lane topology and smooth curve fitting (perception sanity)
 # --------------------------------------------------------------------------------------
 PERCEPTION = dict(
+    # Even out the light (uneven light, shadows, thin glare) in the ground view before the
+    # mat and the lines are looked for: controller/light_filter.py. False = without.
+    light_filter=True,
     # Topology: on every scanline across the lane, left limit < dashed line < right limit.
     # A limit with more than this share of its points on the wrong side of the dashed line
     # (it crosses or folds over it) is dropped.

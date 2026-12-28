@@ -26,6 +26,9 @@ Controls (the car keeps its speed when the keys are released):
   , / .          steering trim left / right, if the car does not drive straight
   L              lap by hand, and from now on laps are counted from this place
   BACKSPACE      race time and laps back to 0
+  F              light filter on/off: evens out uneven light, shadows and glare before the
+                 lane is looked for (starts on; --no-filter starts it off). The recorded
+                 original.mp4 is never filtered: compare on it with compare_filter.py
   SPACE          emergency stop on/off (the speed goes back to 0)
   ESC            quit (stops the car)
 """
@@ -309,6 +312,7 @@ class Autopilot:
         self.race, self.race_start = None, None     # recording of the current race
         self.timer = LapTimer()                       # race time and laps
         self.lap_counter = LapCounter()               # counts them by itself
+        self.light_filter = None                      # None: as the lane follower's settings
         self.in_race = False                          # autonomous race running (TAB)
 
     def update(self, frame, number, auto, limit, manual):
@@ -324,6 +328,9 @@ class Autopilot:
             size = frame.shape[1], frame.shape[0]
             if size != self.size:
                 self.ctl, self.size = self.make(*size, protocol.VIDEO_FPS), size
+                if self.light_filter is None:
+                    self.light_filter = self.ctl.light_filter
+                self.ctl.light_filter = self.light_filter
             elif self.time is not None:                 # the real time between frames
                 self.ctl.dt = min(max(now - self.time, 0.01), 0.2)
             self.number, self.time = number, now
@@ -360,6 +367,12 @@ class Autopilot:
         else:
             self.lap_counter.here(now)
         return t
+
+    def set_light_filter(self, on):
+        """The light filter on or off, at once and for a lane follower made later."""
+        self.light_filter = on
+        if self.ctl:
+            self.ctl.light_filter = on
 
     def reset_timer(self):
         self.timer.reset()
@@ -422,7 +435,7 @@ class Throttle:
         self.speed = 0.0
 
 
-def run_window(link, limit, make_follower=real_lane_follower, races_dir=RACES_DIR):
+def run_window(link, limit, make_follower=real_lane_follower, races_dir=RACES_DIR, light_filter=None):
     import pygame as pg
 
     pg.init()
@@ -433,6 +446,7 @@ def run_window(link, limit, make_follower=real_lane_follower, races_dir=RACES_DI
     steering = ManualDriver()           # only its self-centering wheel is used
     throttle = Throttle()
     pilot = Autopilot(make_follower, races_dir)
+    pilot.light_filter = light_filter
     try:
         _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, throttle)
     finally:
@@ -460,6 +474,9 @@ def _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, thr
                     print(f"Lap {len(pilot.timer.laps)}: {fmt_time(t)}")
             elif ev.key == pg.K_BACKSPACE:              # time and laps back to zero
                 pilot.reset_timer()
+            elif ev.key == pg.K_f or ev.scancode == pg.KSCAN_F:   # any keyboard language
+                pilot.set_light_filter(not pilot.light_filter)
+                print(f"Light filter {'on' if pilot.light_filter else 'off'}")
             elif ev.key == pg.K_TAB:
                 auto = not auto
                 if auto:
@@ -538,7 +555,8 @@ def _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, thr
         mode = f"AUTONOMOUS - {pilot.state}" if auto else "MANUAL"
         if pilot.race:
             mode = f"REC  {mode}"
-        info = font.render(f"{mode}   limit {limit}%  trim {trim:+d}", True,
+        light = "on" if pilot.light_filter else "off"
+        info = font.render(f"{mode}   limit {limit}%  trim {trim:+d}  filter {light}", True,
                            (255, 220, 60) if auto else (235, 235, 235))
         screen.blit(info, (W - 12 - info.get_width(), y + 28))
         screen.blit(font.render("TAB auto  UP/DN speed  LT/RT steer  1-0 limit  , . trim  "
@@ -580,6 +598,7 @@ def main():
     ap.add_argument("--check", action="store_true", help="test connection and camera, without moving the car")
     ap.add_argument("--ip", default=protocol.CAR_IP, help="the car's address (default %(default)s)")
     ap.add_argument("--limit", type=int, default=20, help="starting speed limit %% (default 20)")
+    ap.add_argument("--no-filter", action="store_true", help="start with the light filter off (key F switches it)")
     args = ap.parse_args()
     if not 0 < args.limit <= 100:
         ap.error("--limit must be between 1 and 100")
@@ -597,7 +616,7 @@ def main():
             return run_check(link)
         if args.demo:
             return run_window(link, args.limit, demo_lane_follower, races_dir=None)
-        return run_window(link, args.limit)
+        return run_window(link, args.limit, light_filter=False if args.no_filter else None)
     finally:
         link.close()
         if fake:

@@ -227,6 +227,7 @@ You can also start the program first and connect the Wi-Fi later. To practise wi
 | `,` / `.` | Steering trim, if the car does not drive straight |
 | `L` | A lap by hand; from then on, laps are counted from this place. Normally not needed: laps are counted automatically. Works with any keyboard language. |
 | `BACKSPACE` | Race time and laps back to 0 |
+| `F` | Light filter on/off (section 4.8) |
 | `SPACE` | Emergency stop on/off. The speed goes back to 0. |
 | `ESC` | Quit (stops the car) |
 
@@ -354,7 +355,20 @@ Replaying seven races, the wheel jerk dropped on all of them, the big wheel step
 
 In code: `link = CarLink().start()`, then `frame, number = link.latest()` and `link.drive(wheel, speed)` ([car/link.py](car/link.py)). Wheel and Speed use the same percent scale as the simulator. The protocol is described in [car/protocol.py](car/protocol.py).
 
-### 4.8 Benchmarks
+### 4.8 Light filter
+
+Uneven light, shadows and lamps mirrored in the mat make the pink mat and the black lines look different from place to place. A gentle software filter ([controller/light_filter.py](controller/light_filter.py)) evens this out before the mat and the lines are looked for. It does not touch the camera's settings, and works only on the ground the car reads (the region of interest), so it takes a few milliseconds at most. All three colours are multiplied by the same number, by 1.4 at most, so the colours stay what they are.
+
+It is on by default. In `run_car.py`, `F` switches it while driving, and `--no-filter` starts without it. To make "off" the default, set `light_filter=False` in [controller/tuning.py](controller/tuning.py). The recorded `original.mp4` is never filtered, so every race can be compared both ways:
+
+```bash
+python compare_filter.py                       # the last race: a side-by-side video in runs/, and numbers
+python compare_filter.py 2026-12-27_17-45-36   # another race, or a video file
+python compare_filter.py --no-video            # only the numbers
+python benchmark_races.py --since 2026-12-25 --compare light_filter=False   # many races, numbers only
+```
+
+### 4.9 Benchmarks
 
 Two scripts score the real car's lane follower (the settings in [controller/tuning.py](controller/tuning.py)). Run them before a race, and after every change to the lane math.
 

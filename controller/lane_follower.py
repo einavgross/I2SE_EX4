@@ -60,6 +60,7 @@ from sim.camera import CameraParams, FPVCamera
 from sim.car import CarParams
 
 from controller.lane_state import LaneKalman, measure_line
+from controller.light_filter import LightFilter
 from controller.turn_meter import TurnMeter
 
 YELLOW = (0, 255, 255)  # BGR
@@ -98,6 +99,7 @@ class LaneFollower:
                  # `dash_max_right_cm` to the side, only on the mat (`mat_hsv`), and a line
                  # of just 2 dashes not more than `cross_max_deg` across the car's heading
                  start_max_right_cm=None, dash_max_right_cm=None, mat_hsv=None, cross_max_deg=None,
+                 light_filter=False,                # even out the light first (light_filter.py)
                  # lane topology and robust fitting (real car; see controller/tuning.py)
                  topology_max_wrong=None, fold_max_deg_per_cm=None, fit_huber_cm=None,
                  fit_for_control=False, kappa_max_per_cm=None, max_shift_cm=None, shift_max_age_s=0.3,
@@ -209,6 +211,7 @@ class LaneFollower:
         self.edge_zone = ~cv2.erode(visible.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
         self.edge_zone[:3, :] = True                    # far end of the window
         self.visible = visible
+        self.light_filter, self._light = light_filter, LightFilter(self.s, visible, mat_hsv)
         self.reset()
 
     # ------------------------------------------------------------------ state
@@ -244,6 +247,7 @@ class LaneFollower:
         self._p_over = 0                              # frames with trace(P) > p_max
         self._blend = None                            # (wheel when re-found, time since)
         self._frame = None
+        self._even = None                             # (frame, its evened-out top-down view)
         self.held = None                              # the held line while LOST (drawn)
         self._valid_run = 0                           # line frames in a row since a loss
         self._recovering = False                      # speed kept at v_min until reacq_frames
@@ -296,10 +300,19 @@ class LaneFollower:
         ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
         return cv2.blur(cv2.morphologyEx(img, cv2.MORPH_CLOSE, ker), (k, k))
 
+    def _even_view(self, frame):
+        """The top-down view in colour with its light evened out (once per frame)."""
+        if self._even is None or self._even[0] is not frame:
+            self._even = (frame, self._light.apply(self._warp(frame, (255, 255, 255))))
+        return self._even[1]
+
     def find_dashes(self, frame):
         """Centers (fwd, right) in cm of the dash-shaped dark blobs in the frame."""
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
-        bev = self._warp(gray)
+        if self.light_filter and frame.ndim == 3:
+            bev = cv2.cvtColor(self._even_view(frame), cv2.COLOR_BGR2GRAY)
+        else:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+            bev = self._warp(gray)
         seen = bev[self.visible]
         white = float(np.percentile(seen[::7], 90)) if seen.size else 255.0
         dark = ((bev < self.dark_ratio * white) & self.visible).astype(np.uint8)
@@ -666,14 +679,15 @@ class LaneFollower:
 
     def _mat_mask(self, frame):
         """Bird's-eye mask of the mat, with the lines on it filled in."""
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        hsv = cv2.cvtColor(self._even_view(frame) if self.light_filter else frame, cv2.COLOR_BGR2HSV)
         hues, s_min, v_min = self.mat_hsv
         hue = np.zeros(hsv.shape[:2], bool)
         for lo, hi in hues:
             hue |= (hsv[..., 0] >= lo) & (hsv[..., 0] <= hi)
         pink = (hue & (hsv[..., 1] >= s_min) & (hsv[..., 2] >= v_min)).astype(np.uint8) * 255
-        bev = cv2.warpPerspective(pink, self.M, self.bev_size, flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
-                                  borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        bev = pink if self.light_filter else cv2.warpPerspective(
+            pink, self.M, self.bev_size, flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0)
         r = int(round(self.mat_fill_cm * self.s))       # a dash is ~1 cm wide: close over it
         disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
         return cv2.morphologyEx(bev, cv2.MORPH_CLOSE, disk) > 0
