@@ -110,6 +110,8 @@ class LaneFollower:
                  pursuit_max_l_cm=math.inf, extend_short_line=False,
                  line_memory_s=None, line_memory_reach_cm=8.0, line_memory_tol_cm=4.0,
                  across_start_cm=None, across_deg=60.0,
+                 long_dash_cm=None, long_link_cm=14.0, long_link_deg=75.0,
+                 long_link_from_cm=5.5,
                  solid_piece_cm=None, solid_min_cm=12.0, follow_seen_s=None, follow_seen_cm=2.5,
                  # calm steering on straights (real car; tuning.py CONTROL)
                  straight_delay_s=None, straight_bend_deg=(10.0, 22.0), straight_reach_cm=30.0,
@@ -179,6 +181,9 @@ class LaneFollower:
             line_memory_s, line_memory_reach_cm, line_memory_tol_cm
         self.across_start, self.across_deg = across_start_cm, across_deg
         self.solid_piece, self.solid_min = solid_piece_cm, solid_min_cm
+        self.long_dash, self.long_link, self.long_link_deg = long_dash_cm, long_link_cm, long_link_deg
+        self.long_link_from = long_link_from_cm
+        self.dash_lengths = None                        # cm, same order as the dashes
         self.follow_seen, self.follow_seen_tol = follow_seen_s, follow_seen_cm
         self.p_max, self.p_max_frames, self.tau_track = p_max, p_max_frames, tau_track
         self.track_near, self.blend_s = track_near_cm, blend_s
@@ -301,7 +306,7 @@ class LaneFollower:
         found = self._dash_blobs(dark, limits=True)
         if found is None:
             return np.empty((0, 2))
-        c, areas, cut_ok = found
+        c, areas, cut_ok, lengths = found
         if self.local_dark is not None:
             # Faint dashes (far, blurred, on a bright part of the mat): darker than the mat
             # around them, though not darker than the global threshold. Found in their own
@@ -310,24 +315,25 @@ class LaneFollower:
                      self.visible).astype(np.uint8)
             more = self._dash_blobs(faint, limits=False)
             if more is not None and more[2].any():
-                mc, ma = more[0][more[2]], more[1][more[2]]
+                mc, ma, ml = more[0][more[2]], more[1][more[2]], more[3][more[2]]
                 if len(c):
                     gap = np.hypot(mc[:, None, 0] - c[None, :, 0], mc[:, None, 1] - c[None, :, 1]).min(1)
                     new = gap > self.local_bg * self.s
-                    mc, ma = mc[new], ma[new]
-                c, areas = np.vstack([c, mc]), np.concatenate([areas, ma])
+                    mc, ma, ml = mc[new], ma[new], ml[new]
+                c, areas, lengths = np.vstack([c, mc]), np.concatenate([areas, ma]), np.concatenate([lengths, ml])
                 cut_ok = np.concatenate([cut_ok, np.ones(len(mc), bool)])
         self.partial = not cut_ok.any()                 # only cut-off dashes in view
         if not self.partial:
             # Fallback (car far off the line): dash-sized blobs at the edge of the view.
             # They might be cut-off pieces of a solid line, so they are used only when no
             # complete dash is visible - enough to steer back until real dashes appear.
-            c, areas = c[cut_ok], areas[cut_ok]
+            c, areas, lengths = c[cut_ok], areas[cut_ok], lengths[cut_ok]
         dashes = self._bev_to_ground(c[:, 0], c[:, 1])
         if self.solid_piece is not None and len(dashes):
             keep = ~self._solid_pieces(dashes)
-            dashes, areas = dashes[keep], areas[keep]
+            dashes, areas, lengths = dashes[keep], areas[keep], lengths[keep]
         self.dash_areas = areas                         # cm^2, same order as the dashes
+        self.dash_lengths = lengths
         return dashes
 
     def _on_seen_line(self, dashes):
@@ -390,16 +396,17 @@ class LaneFollower:
             stats[:, cv2.CC_STAT_AREA] / s2
         length = np.hypot(w, h)                         # bounding-box diagonal
         width = area / np.maximum(length, 1e-6)         # mean thickness of the blob
-        dash_like = ((length >= self.dash_len[0]) & (length <= self.dash_len[1]) &
+        longest = self.dash_len[1] if self.long_dash is None or not limits else self.long_dash
+        dash_like = ((length >= self.dash_len[0]) & (length <= longest) &
                      (width <= self.dash_w) & (area >= self.dash_area[0]) &
-                     (area <= self.dash_area[1]))
+                     (area <= self.dash_area[1] * np.maximum(length / self.dash_len[1], 1.0)))
         dash_like[0] = False                            # label 0 = background
         if limits:
             # Solid limit lines (only used to search for the lane): long, thin blobs.
             line_like = (length >= self.edge_min_len) & (width <= self.dash_w)
             line_like[0] = False
             self._labels, self._edge_ids = labels, np.flatnonzero(line_like)
-        return cents[dash_like], area[dash_like], ~cut[dash_like]
+        return cents[dash_like], area[dash_like], ~cut[dash_like], length[dash_like]
 
     def chain(self, dashes):
         """Link dashes into the middle line, starting next to the car."""
@@ -407,6 +414,16 @@ class LaneFollower:
             return None
         dist = np.hypot(dashes[:, 0], dashes[:, 1])
         near = dist < self.start_max
+        # Long dashes (longer than usual, on tracks drawn that way): not everywhere, for a
+        # piece of a border line can be as long. Only to go on where the line would end.
+        lens = self.dash_lengths
+        long = (np.asarray(lens) > self.dash_len[1] if self.long_dash is not None and lens is not None
+                and len(lens) == len(dashes) else np.zeros(len(dashes), bool))
+        # Long dashes also lie further apart: these may be linked over the wider gap.
+        wide = np.asarray(lens) > self.long_link_from if long.size and self.long_dash is not None \
+            and lens is not None and len(lens) == len(dashes) else long
+        near &= ~long | self._on_seen_line(dashes)[0]   # the line starts with one only if it is
+                                                        # on the line seen a moment ago
         if self.start_max_right is not None and self._tracking:   # the line starts ahead
             near &= self._within_side(dashes[:, 1], self.start_max_right, self.turn_wide_start)
         cand = np.flatnonzero(near)
@@ -451,13 +468,17 @@ class LaneFollower:
             v = dashes - path[-1]
             L = np.hypot(v[:, 0], v[:, 1])
             cosang = (v @ u) / np.maximum(L, 1e-9)
-            ok = (L >= self.link[0]) & (L <= self.link[1]) & (cosang >= cos_max)
+            ok = (L >= self.link[0]) & (L <= self.link[1]) & (cosang >= cos_max) & ~long
             ok[list(used)] = False
             if sharp is not None and not ok.any() and len(path) >= 2:   # only when the line
                 # would end here, and its direction is known (2+ dashes)
                 ok = (sharp[0] & (L >= self.link[0]) & (L <= self.link_sharp_cm) &
-                      (cosang >= sharp[1]))
+                      (cosang >= sharp[1]) & ~long)
             ok[list(used)] = False
+            if wide.any() and not ok.any():             # the line would end here
+                ok = ((long | (wide & wide[last])) & (L >= self.link[0]) & (L <= self.long_link) &
+                      (cosang >= math.cos(math.radians(self.long_link_deg))))
+                ok[list(used)] = False
             if seen is not None and seen[last]:
                 on = seen & (along > along[last]) & (L >= self.link[0]) & (L <= self.link[1])
                 on[list(used)] = False
@@ -639,6 +660,8 @@ class LaneFollower:
             cols = np.clip(((dashes[:, 1] + self.span) * self.s).astype(int), 0, on.shape[1] - 1)
             keep &= on[rows, cols]
         self.dash_areas = areas[keep]
+        if self.dash_lengths is not None and len(self.dash_lengths) == len(keep):
+            self.dash_lengths = self.dash_lengths[keep]
         return dashes[keep]
 
     def _mat_mask(self, frame):

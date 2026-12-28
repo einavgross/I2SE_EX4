@@ -60,6 +60,16 @@ PERCEPTION = dict(
     # ends are pieces of it, not dashes. Real dashes are half a lane (9 cm) beside it.
     solid_piece_cm=7.0,
     solid_min_cm=12.0,
+    # Tracks drawn with long, widely spaced dashes (races 2026-12-27: dashes of 8-13 cm in
+    # the corners, 10-12 cm apart; they were not seen as dashes, and the car drove straight
+    # off). Dashes up to long_dash_cm count too, but only to go on where the line would
+    # otherwise end, for a piece of a border line can be as long. There, a long dash, or two
+    # dashes longer than long_link_from_cm, may be long_link_cm apart and turn up to
+    # long_link_deg. Tracks with short dashes are driven as before.
+    long_dash_cm=13.0,
+    long_link_cm=14.0,
+    long_link_deg=75.0,
+    long_link_from_cm=5.5,
     # The next dash: one within follow_seen_cm of the middle line seen in the last
     # follow_seen_s comes before one that only lies straighter ahead.
     follow_seen_s=0.25,
