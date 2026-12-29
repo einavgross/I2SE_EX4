@@ -391,6 +391,8 @@ class Autopilot:
 
     def end_race(self):
         if self.in_race:                    # an autonomous race ended: its clock stops
+            if (at := self.lap_counter.finish()) is not None:       # done just before the end
+                self.timer.lap(at)
             self.timer.stop(time.monotonic())
             self.in_race = False
         if self.race:

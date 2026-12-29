@@ -13,6 +13,7 @@ from tests.test_blind_turn import _u_turn_sim
 
 RNG = np.random.default_rng(3)
 START, OTHER, ALIKE = (cv2.resize(RNG.integers(0, 255, (6, 16), np.uint8), (320, 180)) for _ in range(3))
+HAND = 255 - START                                      # nothing like the start
 ALIKE = cv2.addWeighted(START, 0.62, ALIKE, 0.38, 0)    # looks a lot like the start
 
 
@@ -67,6 +68,39 @@ def test_standing_still_before_the_start_and_during_a_lap():
     laps, _ = _drive(LapCounter(), [(3.0, 0, OTHER, 0)] + LAP[:2] + [(5.0, 0, OTHER, 0)] + LAP[2:]
                      + [(1.0, 0, START, 16)])
     assert laps == pytest.approx([17.5], abs=0.3)        # the start is where it began to drive
+
+
+def test_a_hand_in_front_of_the_camera_at_the_start():
+    """Race 2026-12-27 17:18: the first picture was a hand, so the start was never seen again."""
+    hand = [(0.2, 0, HAND, 16)]
+    laps, _ = _drive(LapCounter(), hand + LAP * 2 + [(1.0, 0, START, 16)])
+    assert laps == pytest.approx([9.7, 19.2], abs=0.4)
+
+
+def test_turned_round_on_the_track_is_not_a_lap():
+    """Race 2026-12-21 21:49: after lap 1 the car drove back the other way."""
+    back = [(4.0, -200, OTHER, 16), (4.0, -210, OTHER, 16), (1.0, 0, START, 16)]
+    assert len(_drive(LapCounter(), LAP + [(1.0, 0, START, 16)] + back)[0]) == 1
+
+
+def test_carried_by_hand_is_not_a_lap():
+    """Race 2026-12-21 21:13: the turning while the car was carried made a lap."""
+    carried = [(2.0, 100, OTHER, 16), (3.0, 300, OTHER, 0), (4.0, 300, OTHER, 16)]
+    assert len(_drive(LapCounter(), LAP + [(1.0, 0, START, 16)] + carried)[0]) == 1
+
+
+def test_a_weak_match_waits_for_the_real_start():
+    """Race 2026-12-21 21:49: a similar view 0.8 s before the start was taken for it."""
+    before = [(1.0, 0, START, 16), (8.0, 400, OTHER, 16), (0.2, 0, ALIKE, 16), (0.6, 10, OTHER, 16)]
+    laps, _ = _drive(LapCounter(), before + [(1.0, 0, START, 16)])
+    assert laps == pytest.approx([9.85], abs=0.1)
+
+
+def test_a_lap_done_just_before_the_race_ends():
+    c = LapCounter()
+    assert _drive(c, LAP + [(0.2, 0, START, 16)])[0] == []      # not confirmed yet
+    assert c.finish() == pytest.approx(9.55, abs=0.1)
+    assert c.finish() is None
 
 
 def test_key_l_makes_this_place_the_start():
