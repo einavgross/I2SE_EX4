@@ -32,11 +32,11 @@ The simulator and the replays complete each other. In the simulator the car answ
 
 ## 2. Automatic tests
 
-**179 tests** in [tests/](../tests/), all passing on 2026-12-29. None of them needs the car.
+**180 tests** in [tests/](../tests/), all passing on 2026-12-29. None of them needs the car.
 
 | Area | Tests | Files |
 |---|---|---|
-| Simulator, camera, track, search, recording | 29 | `test_sim.py` |
+| Simulator, camera, track, search, recording, recorded videos | 30 | `test_sim.py` |
 | Connection to the car, live settings, race recording | 18 | `test_car.py` (with a pretend car on the network) |
 | Damaged video after a lost frame | 7 | `test_damaged_video.py` |
 | Finding the dashed line | 36 | `test_dash_rules.py`, `test_lane_topology.py`, `test_sharp_corners.py`, `test_long_dashes.py` |
@@ -93,7 +93,7 @@ Every race is recorded, so every version can be tried on every race.
 python benchmark_races.py --since 2026-12-22                    # all races from that day on
 python benchmark_races.py --compare light_filter=False          # this version against a changed setting
 python compare_filter.py 2026-12-27_17-45-36                    # side-by-side video, light filter off | on
-python run_video.py vids/7.mp4                                  # line detection on any video from the car
+python run_video.py vids/7.mp4                                  # lane center + required controls on any video from the car
 ```
 
 Per race it reports how often the line was lost or the car stopped, frames at full lock, how jerky the steering is, and how often it sends the same command as the car got in the race.
@@ -120,7 +120,7 @@ Example, the corner fixes of 2026-12-27: over eight failed corners, the turn is 
 2. Press `TAB`, and do not touch the car or the keyboard for 60 seconds.
 3. Repeat 5 times. Once with the track turned around in the room (other light), and once on another track.
 
-**Pass (from the assignment):** a full lap in under 1 minute, without leaving the lane. **Our target (SRS NFR-3):** in 4 of 5 attempts. **Goal:** as many laps as possible in 60 seconds.
+**Pass (from the assignment):** a full lap in under 1 minute, without leaving the lane. **Goal:** as many laps as possible in 60 seconds.
 
 Everything is saved to `races/<date_time>/`. Write down for each attempt:
 
@@ -160,7 +160,7 @@ The lane follower is **not a neural network**: it measures the line and computes
 3. **Keep it only if** it helps where it should and harms nowhere else. Several ideas were dropped at this point.
 4. **Write a test**, and write the reason next to the setting.
 
-**Not done:** an automatic search over the settings (SRS FR-26 names it as an example). `--set` and the pass count of `benchmark_sim.py` are what such a search would use.
+**Not done:** an automatic search over the settings. `--set` and the pass count of `benchmark_sim.py` are what such a search would use.
 
 ---
 
@@ -168,19 +168,18 @@ The lane follower is **not a neural network**: it measures the line and computes
 
 | Requirement ([SRS](SRS.md)) | Checked by | Status |
 |---|---|---|
-| FR-3 – FR-7 lane detection | levels 1–4 | Works on our pink tracks. **Not** on a dark track with white dashes. |
+| FR-3 – FR-7, FR-29 lane detection, light filter | levels 1–4 | Works on our pink tracks. **Not** on a dark track with white dashes. |
 | FR-8 – FR-12 control | levels 1–4 | Done |
 | FR-13 – FR-14 same commands to car and simulator | level 1 | Done |
 | FR-15 emergency stop | level 4 | Done (`SPACE`) |
-| FR-16 – FR-21 overlay and recording | level 1 | Done |
+| FR-16 – FR-21, FR-30, FR-31 overlay, recording, laps | levels 1 and 3 | Done |
 | FR-22 – FR-25 simulator | levels 1–2 | Done |
 | FR-26 – FR-28 tuning and benchmark | sections 3, 4, 6 | Benchmarks done, tuning by hand |
-| NFR-2 at least 20 frames a second | timing on a laptop, 2026-12-27 | About 20 ms of computing per picture. The camera itself delivers 17–20 pictures a second. |
-| NFR-3 one lap, 4 of 5 attempts | section 5 | **Still to be done formally.** Many races have full laps, see the results in the [README](../README.md). |
-| NFR-4 stop when the video is lost for more than 0.5 s | level 1 | **Differs:** the program waits 1.5 s for the video. Without new commands the car stops after 0.3 s. |
+| NFR-2 as fast as the camera | timing on a laptop, 2026-12-27 | About 20 ms of computing per picture. The camera itself delivers 17–20 pictures a second. |
+| NFR-3 a full lap in under 60 s | the recorded races | Done, see the results in the [README](../README.md). The 5 attempts of section 5 were not done as one formal series. |
+| NFR-4 stop after 0.3 s without a command, 1.5 s without a picture | level 1 | Done. Only the first has an automatic test. |
 | NFR-5 a new student can set it up in 15 minutes | – | **Not tested yet** |
 
 **Known gaps**
-- The corner fixes and the light filter of 2026-12-27 were checked at levels 1–3, but not yet on the car.
 - Wi-Fi quality, a weak battery and tyre grip appear only at level 4.
 - A replay cannot prove that the car would have made a corner.

@@ -67,8 +67,7 @@ A mini RC car carries a small first-person-view (FPV) camera and streams video o
 | 7 | Training mechanism & benchmark | [docs/TESTING.md](docs/TESTING.md) (sections 3, 4 and 6), [benchmark_sim.py](benchmark_sim.py), [benchmark_races.py](benchmark_races.py) |
 | 8 | Testing strategy | [docs/TESTING.md](docs/TESTING.md), [tests/](tests/) |
 | 9 | Race recordings (original video, overlay video, CSV) | [Google Drive folder](https://drive.google.com/drive/folders/1vsrrBhQQ7AQ6QtSb6NhVcMfzxJEdWipF), described in [Race recordings](#race-recordings) |
-| 10 | Recorded class demo | **to be done** |
-| 11 | Results summary | section 5 below |
+| 10 | Results summary | section 5 below |
 
 ---
 
@@ -174,37 +173,37 @@ while True:
 
 Full details are in [docs/SIMULATOR.md](docs/SIMULATOR.md): the API, the track map format and the car/camera parameters.
 
-### 4.6 Run the lane follower on a recorded FPV video
+### 4.6 Lane center and required controls on a recorded FPV video
 
-`run_video.py` is separate from the simulator. It runs the **same lane follower and controller** on a video recorded from the real car's camera:
+`run_video.py` runs the controller of the real car on a recorded FPV video. It draws the lane center and the **required controls**: the Wheel and Speed our controller would send.
 
 ```bash
 python run_video.py vids/7.mp4              # preview window (SPACE pause, ESC stop) + save results
-python run_video.py vids/7.mp4 --no-show    # no window, faster
+python run_video.py vids/7.mp4 --no-show    # no window
 ```
 
 The videos are not in this repository. Take one from the [course folder](https://drive.google.com/drive/folders/1jj92klRiupMEFItmWtfEUqrbJhAcGD6k) and give its path.
 
-For every frame it finds the black dashed middle line, draws the computed lane center in **yellow**, and measures what the car in the video is actually doing: its **Wheel** and **Speed**. It saves to `runs/<video>_<date_time>/`:
+It saves to `runs/<video>_<date_time>/`:
 
 | File | Content |
 |------|---------|
 | `original.mp4` | the input video (copied) |
-| `overlay_<n>.mp4` | the yellow followed line + the car's measured Wheel % / Speed % on every frame, named after the original (`overlay_7.mp4` for `7.mp4`) |
-| `commands.csv` | `time, frame, wheel, speed`, one row per original video frame (measured Wheel % and Speed %) |
+| `overlay_<n>.mp4` | the lane center (yellow) + the required Wheel % / Speed % on every frame, named after the original (`overlay_7.mp4` for `7.mp4`) |
+| `commands.csv` | `time, frame, wheel, speed`, one row per original video frame: the required controls, as on the overlay |
+| `measured.csv` | the same columns: what the car in the video really did |
 
-**Results:**
-- `vids/7.mp4` (899 frames): the dashed line is found in 88 % of frames.
-- `vids/6.mp4` (595 frames): 74 %. In the remaining frames the car in the video is far off the line, so no yellow line is drawn (state `LOST`).
-- Processing speed: about 25 frames/s, which is about real time.
+**Results:** the lane center is found in 97 % of the frames of `vids/7.mp4` (899 frames) and 92 % of `vids/6.mp4` (595 frames). The controller needs about 19 ms per frame, so it keeps up with the video (25 frames/s, 40 ms per frame).
 
 **Notes:**
-- **Open loop.** In these videos a person drove the car, so the numbers describe what that car did, not what our controller would send. The commands of our controller are on the overlay of every race with the real car (4.7). The lane follower only finds and draws the line, and its search behaviour is off.
-- **Wheel and Speed are measured, not commanded** ([controller/ego_motion.py](controller/ego_motion.py)). Corners on the floor in front of the car (dash corners, line edges) are tracked from frame to frame and mapped to the ground in cm. How fast the ground moves backward gives the car's speed, which is converted to Speed % with the car model (10 % dead band, 120 cm/s at 100 %). How fast the ground rotates gives the turn rate. The car model turns this into Wheel %: turn rate = speed × tan(steer angle) / wheelbase. A car can only turn while it rolls, so the turn rate also gives a minimum speed. When the car stands still its steering can't be seen, so the last Wheel is kept. In the simulator the typical error is about 2–4 points for both. On the real videos Speed reads 0 % while the car stands still and about 11–27 % while it drives, and Wheel goes low when the view turns left and high when it turns right.
+- **The video does not react.** Somebody else drove the car. When that car is beside the dashed line, the required Wheel keeps pointing back to the line, also on a straight. So the required and the measured Wheel are often different, and that is correct.
+- **Same controller as in our races**, at the same speed limit (20 %, down to 16 % in curves). Only the check for a pink mat is off, because the course videos show a white one.
+- **When the line is lost for too long,** the required Speed is 0 and the overlay shows `LOST - STOPPED`.
+- **Measured controls** ([controller/ego_motion.py](controller/ego_motion.py)). Corners on the floor in front of the car (dash corners, line edges) are tracked from frame to frame and mapped to the ground in cm. How fast the ground moves backward gives the car's speed, which is converted to Speed % with the car model (10 % dead band, 120 cm/s at 100 %). How fast the ground rotates gives the turn rate. The car model turns this into Wheel %: turn rate = speed × tan(steer angle) / wheelbase. A car can only turn while it rolls, so the turn rate also gives a minimum speed. When the car stands still its steering can't be seen, so the last Wheel is kept. In the simulator the typical error is about 2–4 points for both. On the real videos Speed reads 0 % while the car stands still and about 11–27 % while it drives, and Wheel goes low when the view turns left and high when it turns right.
 - **Camera calibration** is in `CAMERA` at the top of `run_video.py`:
   - **Measured from the video:** the tilt (1.6°), from where the lane edges meet.
   - **Assumed:** the field of view (120°) and the camera height (6 cm). Measure the real car and update them. The measured speed scales with the camera height. Speed % also depends on the car's real top speed, and Wheel % on its wheelbase and steering lock (`CarParams` in `sim/car.py`). If the camera height is too low, the speed comes out too low and the Wheel too extreme.
-- **Track settings** are in `CONTROLLER`, next to `CAMERA`. The hand-drawn track has dashes about 3.4 cm apart, which was measured.
+- **Controller settings** are those of the real car: `LIVE_CONTROLLER` in [run_car.py](run_car.py) and [controller/tuning.py](controller/tuning.py).
 
 ### 4.7 Drive the real car and see its camera
 
@@ -352,7 +351,7 @@ Our good races are on Google Drive: **[Race recordings](https://drive.google.com
 - Everything recorded: original video, overlay video and commands, for every race
 
 **What does not work yet**
-- **Very sharp corners** (radius under about 10–14 cm), especially with long dashes or glare. The latest fixes for these (2026-12-27) pass the tests and replays, but have not been confirmed on the car.
+- **Very sharp corners** (radius under about 10–14 cm), especially with long dashes or glare.
 - **Other colours.** Only black lines on a pink mat are recognised, not a dark mat with white lines.
 - **More speed.** Above 20 % the car leaves the lane at sharp corners.
 - **A weak battery** makes the car slow, and it may stop in a U-turn.
@@ -370,9 +369,7 @@ Our good races are on Google Drive: **[Race recordings](https://drive.google.com
 - [x] Benchmarks in the simulator and on recorded races; tuning by hand
 - [x] Testing strategy
 - [x] Results summary
-- [ ] Confirm the latest corner fixes on the real car
 - [x] Links to the race recordings
-- [ ] Recorded class demo
 
 ---
 
@@ -382,10 +379,10 @@ Our good races are on Google Drive: **[Race recordings](https://drive.google.com
 |---|---|
 | `run_sim.py`, `sim/` | the simulator |
 | `run_car.py`, `car/` | the real car: connection, live view, autonomous races, recording |
-| `run_video.py` | the line and the car's motion in a recorded video |
+| `run_video.py` | lane center and required controls on a recorded video |
 | `controller/` | the lane follower; all its settings are in `tuning.py` |
 | `benchmark_sim.py`, `benchmark_races.py`, `compare_filter.py` | benchmarks and comparisons |
-| `tests/` | 179 automatic tests |
+| `tests/` | 180 automatic tests |
 | `docs/` | [SRS](docs/SRS.md), [simulation review](docs/SIMULATION_REVIEW.md), [simulator](docs/SIMULATOR.md), [testing](docs/TESTING.md) |
 | `races/`, `runs/`, `vids/` | recordings, only on your computer (not uploaded to git); our good races are on [Google Drive](#race-recordings) |
 

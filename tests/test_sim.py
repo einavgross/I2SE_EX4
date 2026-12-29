@@ -214,6 +214,33 @@ def test_real_video_overlay_and_csv(tmp_path):
     assert all(0 <= float(r[2]) <= 100 and 0 <= float(r[3]) <= 100 for r in rows[1:])
     assert int(cv2.VideoCapture(str(out / "overlay_7.mp4")).get(cv2.CAP_PROP_FRAME_COUNT)) == n
     assert (out / "original.mp4").stat().st_size == VIDEO.stat().st_size
+    measured = list(csv.reader(open(out / "measured.csv")))
+    assert len(measured) == len(rows) and measured != rows
+
+
+def test_recorded_video_shows_the_required_controls(tmp_path):
+    """run_video.py gives our controller's commands, not what the car in the video did. The
+    car in this video stands still beside the line on a white mat: steer back to it."""
+    import csv
+    import cv2
+    from run_video import SPEED_LIMIT, make_camera, process
+    for right_of_line in (True, False):
+        frame = np.full((478, 848, 3), 235, np.uint8)
+        cam = LaneFollower(make_camera(848, 478))
+        side = -5.0 if right_of_line else 5.0
+        for fwd in np.arange(14.0, 45.0, 5.0):
+            box = [(fwd, side - 0.5), (fwd + 2.5, side - 0.5), (fwd + 2.5, side + 0.5), (fwd, side + 0.5)]
+            cv2.fillPoly(frame, [np.round(cam._ground_to_image(box)).astype(np.int32)], (15, 15, 15))
+        path = tmp_path / f"beside_{right_of_line}.mp4"
+        video = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 25, (848, 478))
+        for _ in range(25):
+            video.write(frame)
+        video.release()
+        out = process(path, tmp_path / "out", show=False)
+        last = list(csv.DictReader(open(out / "commands.csv")))[-1]
+        assert (float(last["wheel"]) < 45) if right_of_line else (float(last["wheel"]) > 45)
+        assert 0 < float(last["speed"]) <= SPEED_LIMIT
+        assert float(list(csv.DictReader(open(out / "measured.csv")))[-1]["speed"]) == 0
 
 
 @pytest.mark.parametrize("track", ["default", "oval"])
