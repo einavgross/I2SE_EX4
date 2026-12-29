@@ -32,7 +32,7 @@ The simulator and the replays complete each other. In the simulator the car answ
 
 ## 2. Automatic tests
 
-**174 tests** in [tests/](../tests/), all passing on 2026-12-28. None of them needs the car.
+**179 tests** in [tests/](../tests/), all passing on 2026-12-29. None of them needs the car.
 
 | Area | Tests | Files |
 |---|---|---|
@@ -43,7 +43,7 @@ The simulator and the replays complete each other. In the simulator the car answ
 | Uneven light, shadows, glare | 16 | `test_light_filter.py` |
 | Steering and speed | 25 | `test_smoothing.py`, `test_curvature_control.py`, `test_straight_line.py` |
 | Line lost: hold, stop, finish the U-turn | 24 | `test_lane_state.py`, `test_blind_turn.py` |
-| Lap counter and video speed | 10 | `test_lap_counter.py` |
+| Lap counter and video speed | 15 | `test_lap_counter.py` |
 | The benchmark scripts | 9 | `test_benchmarks.py` |
 
 To run one file: `python -m pytest -q tests/test_blind_turn.py`.
@@ -57,8 +57,6 @@ To run one file: `python -m pytest -q tests/test_blind_turn.py`.
 | 2026-12-24 00:32 | Glare cut the border line into false dashes | `test_sharp_corners.py` |
 | 2026-12-24 22:36 | Zigzag on straights | `test_straight_line.py` |
 | 2026-12-27 17:01, 18:20 | Corners with long dashes were not followed | `test_long_dashes.py` |
-
-The whole story of these races is in [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md).
 
 ---
 

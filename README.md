@@ -62,11 +62,11 @@ A mini RC car carries a small first-person-view (FPV) camera and streams video o
 | 2 | Software Requirements Specification | [docs/SRS.md](docs/SRS.md) |
 | 3 | Technical review of simulations | [docs/SIMULATION_REVIEW.md](docs/SIMULATION_REVIEW.md) |
 | 4 | Simulation (built) | [sim/](sim/), [docs/SIMULATOR.md](docs/SIMULATOR.md) |
-| 5 | Control-loop framework | [controller/](controller/), [docs/SIMULATOR.md](docs/SIMULATOR.md#3a-autonomous-mode-lane-follower), [docs/DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md) |
+| 5 | Control-loop framework | [controller/](controller/), [docs/SIMULATOR.md](docs/SIMULATOR.md#3a-autonomous-mode-lane-follower) |
 | 6 | Video overlay tool (lane center + Wheel/Speed) | live: [run_car.py](run_car.py) (4.7); recorded video: [run_video.py](run_video.py) (4.6) |
 | 7 | Training mechanism & benchmark | [docs/TESTING.md](docs/TESTING.md) (sections 3, 4 and 6), [benchmark_sim.py](benchmark_sim.py), [benchmark_races.py](benchmark_races.py) |
 | 8 | Testing strategy | [docs/TESTING.md](docs/TESTING.md), [tests/](tests/) |
-| 9 | Race recordings (original video, overlay video, CSV) | recorded; **links to be added** (too large for GitHub) |
+| 9 | Race recordings (original video, overlay video, CSV) | [Google Drive folder](https://drive.google.com/drive/folders/1vsrrBhQQ7AQ6QtSb6NhVcMfzxJEdWipF), described in [Race recordings](#race-recordings) |
 | 10 | Recorded class demo | **to be done** |
 | 11 | Results summary | section 5 below |
 
@@ -250,7 +250,7 @@ What it does when things are not perfect:
 
 In curves it slows to 80 % of the speed limit. On straights it allows for its own delay, so that it does not zigzag; this assumes the steering trim it was measured with, so do not change the trim without a reason.
 
-**Settings.** Everything that can be tuned is explained in [controller/tuning.py](controller/tuning.py). The camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER`) are at the top of [run_car.py](run_car.py). **How it was developed**, race by race, with the reasons for each rule: [docs/DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md).
+**Settings.** Everything that can be tuned is explained in [controller/tuning.py](controller/tuning.py). The camera and track settings (`LIVE_CAMERA`, `LIVE_CONTROLLER`) are at the top of [run_car.py](run_car.py).
 
 **For a good race:** charge the car's battery fully, plug in the laptop, close heavy programs (Zoom, browsers), and close every old `run_car.py` window before you start it. On a track you draw yourself, use short dashes (3–4 cm) close together, and corners with a radius of at least 14 cm.
 
@@ -306,21 +306,44 @@ Both can try a changed setting without editing a file: `--set lookahead=26.0`, o
 
 ## 5. Results
 
-**The car drives full laps by itself, in about 13 seconds, well under the required minute.** Best result so far: **4 laps in the first 54 seconds** of one race.
+**The car drives full laps by itself, in 10 to 17 seconds, well under the required minute.** Best result so far: **5 laps in the first 52 seconds** of a race (2026-12-23 22:18), on a simple track that turns only one way. On our harder track, which bends both ways: **4 laps in the first 54 seconds** (2026-12-25 00:22).
 
 Races with the real car, speed limit 20 %, nobody steering:
 
 | Race | Track | Laps | Lap times | Laps in the first 60 s |
 |---|---|---|---|---|
-| 2026-12-23 22:20 | A | 4 | 15.5–17.7 s | 3 |
-| 2026-12-24 22:36 | A | 4 | 13.8–14.7 s | 4 |
-| 2026-12-24 23:47 | A | 12 | 13.4–15.5 s | 4 |
-| 2026-12-25 00:22 | A | 7 | 13.0–13.9 s (the 7th: 32.3 s, with a stop) | 4 |
-| 2026-12-27 16:56 | B, short dashes | 3 (41 s race) | 11.1–12.7 s | 3 |
+| 2026-12-22 01:34 | turns both ways | 3 | 15.5–16.7 s | 3 |
+| 2026-12-23 21:12 | turns both ways | 5 | 14.0–15.1 s | 4 |
+| **2026-12-23 22:18** | turns one way | 6 | 10.2–10.7 s | **5** |
+| 2026-12-23 22:20 | turns both ways | 4 | 15.5–17.7 s | 3 |
+| 2026-12-24 22:36 | turns both ways | 4 | 13.8–14.7 s | 4 |
+| 2026-12-24 23:47 | turns both ways | 12 | 13.4–15.5 s | 4 |
+| 2026-12-25 00:22 | turns both ways | 7 | 13.0–13.9 s (the 7th: 32.3 s, with a stop) | 4 |
+| 2026-12-27 16:56 | turns one way, short dashes | 3 (41 s race) | 11.1–12.7 s | 3 |
 
-The laps of the first three races were counted later from the recordings, with the lap counter that now runs live. These are our better races; others ended at a sharp corner. The table shows completed laps; whether a wheel touched a line has to be checked on the overlay videos.
+The laps of the races up to 2026-12-24 were counted later from the recordings, with the lap counter that now runs live. These are our better races; others ended at a sharp corner. The table shows completed laps; whether a wheel touched a line has to be checked on the overlay videos.
 
-**In the simulator:** 19 of 24 benchmark runs pass (at least one lap in 60 s, never out of the lane), 11 of 12 at our race speed.
+### Race recordings
+
+Our good races are on Google Drive: **[Race recordings](https://drive.google.com/drive/folders/1vsrrBhQQ7AQ6QtSb6NhVcMfzxJEdWipF)** (the videos are too large for GitHub). Each race has its own folder with `original.mp4` (the car's camera), `overlay.mp4` (the same with the lane center, Wheel and Speed) and `commands.csv`.
+
+| Race | Laps | Video from an upper camera |
+|---|---|---|
+| [2026-12-22_01-34-45](https://drive.google.com/drive/folders/12hCL-BdaoDLqmagNzX1I7WSuIU0au09E) | 3 | `20261222_013444.mp4` |
+| [2026-12-23_21-12-02](https://drive.google.com/drive/folders/1xtGXQvacG5CmPqlnzsvw8i4tn_gx1_EL) | 5 | – |
+| [2026-12-23_22-18-55](https://drive.google.com/drive/folders/1WEpiTco0yrQvMzIFegBhxfkidaxLLWc8) | 6 | – |
+| [2026-12-23_22-20-15](https://drive.google.com/drive/folders/185NHmC4ndk5bKHDezZ_U0YIJ2ydps6K9) | 4 | – |
+| [2026-12-24_22-36-53](https://drive.google.com/drive/folders/1LxVo-d7eifWHufELvfmCFin1fjKUFv19) | 4 | `20261224_223651.mp4` |
+| [2026-12-24_23-47-44](https://drive.google.com/drive/folders/1t8RPRenQAfYBOeHL3pAc0Q7_A6_Kdc8F) | 12 | – |
+| [2026-12-25_00-22-44](https://drive.google.com/drive/folders/14uPxAWTgnoLMZx0VmzwbABVhKhRVv7vA) | 7 | `20261225_002244.mp4` |
+
+> **Note:** some of the race folders also contain a video of the race taken from an upper camera (see the table). Its file name is the date and time it was filmed.
+
+### In the simulator
+
+19 of 24 benchmark runs pass (at least one lap in 60 s, never out of the lane), 11 of 12 at our race speed.
+
+### What works and what does not
 
 **What works well**
 - Following the dashed line on two different hand-drawn tracks, also through U-turns where the line leaves the camera's view
@@ -348,7 +371,7 @@ The laps of the first three races were counted later from the recordings, with t
 - [x] Testing strategy
 - [x] Results summary
 - [ ] Confirm the latest corner fixes on the real car
-- [ ] Links to the race recordings
+- [x] Links to the race recordings
 - [ ] Recorded class demo
 
 ---
@@ -362,9 +385,9 @@ The laps of the first three races were counted later from the recordings, with t
 | `run_video.py` | the line and the car's motion in a recorded video |
 | `controller/` | the lane follower; all its settings are in `tuning.py` |
 | `benchmark_sim.py`, `benchmark_races.py`, `compare_filter.py` | benchmarks and comparisons |
-| `tests/` | 174 automatic tests |
-| `docs/` | [SRS](docs/SRS.md), [simulation review](docs/SIMULATION_REVIEW.md), [simulator](docs/SIMULATOR.md), [testing](docs/TESTING.md), [development log](docs/DEVELOPMENT_LOG.md) |
-| `races/`, `runs/`, `vids/` | recordings, only on your computer (not uploaded to git) |
+| `tests/` | 179 automatic tests |
+| `docs/` | [SRS](docs/SRS.md), [simulation review](docs/SIMULATION_REVIEW.md), [simulator](docs/SIMULATOR.md), [testing](docs/TESTING.md) |
+| `races/`, `runs/`, `vids/` | recordings, only on your computer (not uploaded to git); our good races are on [Google Drive](#race-recordings) |
 
 ---
 
