@@ -1,21 +1,24 @@
-"""Run the lane follower on a recorded FPV video from the real RC car and measure
-what the car in the video is doing (Wheel % and Speed %).
+"""Run the lane follower on a recorded FPV video from the RC car: draw the lane center and
+the required controls (Wheel % and Speed %).
 
     python run_video.py vids/7.mp4              # process, show a preview window, save results
     python run_video.py vids/7.mp4 --no-show    # process without a window (faster)
 
-For every frame it detects the black dashed middle line and draws it (yellow), and
-measures the car's real Wheel and Speed from the video itself (visual odometry: how fast
-the floor moves past the camera and how fast it turns, see controller/ego_motion.py).
+For every frame it finds the dashed middle line, draws it (yellow), and computes the
+required controls: what our controller would send to the car in this situation. It is the
+controller that drives the real car (run_car.py), at the same speed limit.
 Saved to runs/<video>_<date_time>/:
     original.mp4   the input video (copied)
-    overlay_<n>.mp4  yellow followed line + Wheel % / Speed % (+ state) on every frame
+    overlay_<n>.mp4  yellow followed line + required Wheel % / Speed % on every frame
                      (<n> = the original's name, e.g. overlay_7.mp4 for 7.mp4)
     commands.csv   time, frame, wheel, speed - one row per original video frame
-                   (the measured Wheel % and Speed % of the car in the video)
+                   (the required controls, as on the overlay)
+    measured.csv   the same columns: what the car in the video really did, measured from
+                   the moving floor (visual odometry, see controller/ego_motion.py)
 
-A person drove the car in these videos, so the numbers describe what that car did. The
-lane follower only draws the line it sees; its own commands are not used (search off).
+Somebody else drove the car in the video, so it does not react to our controls: when that
+driver is beside the line, the required Wheel keeps pointing back to it. The controller is
+told how the car really moved.
 
 Keys in the preview window: SPACE pause, ESC / Q stop (results so far are saved).
 """
@@ -44,9 +47,12 @@ CAMERA = dict(width=848, height=478, hfov_deg=120.0, height_cm=6.0, pitch_deg=1.
 # Controller settings for the real (hand-drawn) track: dashes ~3.4 cm apart (measured),
 # so dashes are linked only 1.5-7 cm apart and with at most 40 deg turn; the camera is
 # so low that dashes beyond ~40 cm are too blurred to separate.
+# These are the base: LIVE_CONTROLLER in run_car.py builds on them and is what is used.
 CONTROLLER = dict(far_cm=40.0, link_cm=(1.5, 7.0), link_max_turn_deg=40.0, start_max_cm=25.0,
                   lookahead_cm=22.0, dash_len_cm=(0.8, 8.0), dash_area_cm2=(0.3, 10.0),
                   lane_width_cm=15.0)
+
+SPEED_LIMIT = 20.0      # %, the speed limit of our races
 # ---------------------------------------------------------------------------------------
 
 
@@ -55,7 +61,12 @@ def make_camera(width, height):
 
 
 def make_controller(width, height, fps):
-    return LaneFollower(make_camera(width, height), fps=fps, search=False, **CONTROLLER)
+    """The real car's controller, with the camera of these videos. The mat may have any
+    light colour (the course videos show a white one), so the pink mat is not checked."""
+    from run_car import CURVE_SPEED, LIVE_CONTROLLER        # here: run_car imports this file
+    settings = {**LIVE_CONTROLLER, "mat_hsv": None, "tau_track": None, "log_events": False}
+    return LaneFollower(make_camera(width, height), fps=fps, max_speed=SPEED_LIMIT,
+                        min_speed=CURVE_SPEED * SPEED_LIMIT, **settings)
 
 
 def process(video, out_root="runs", show=True):
@@ -75,6 +86,9 @@ def process(video, out_root="runs", show=True):
     csv_file = open(out / "commands.csv", "w", newline="")
     log = csv.writer(csv_file)
     log.writerow(["time", "frame", "wheel", "speed"])
+    measured_file = open(out / "measured.csv", "w", newline="")
+    measured_log = csv.writer(measured_file)
+    measured_log.writerow(["time", "frame", "wheel", "speed"])
 
     ctl = make_controller(w, h, fps)
     ego = EgoMotion(make_camera(w, h), fps=fps)    # measures what the car is doing
@@ -88,14 +102,16 @@ def process(video, out_root="runs", show=True):
                 ok, frame = cap.read()
                 if not ok:
                     break
-                ctl(frame)                              # finds the line to draw
+                wheel, speed = ctl(frame)               # the required controls
                 ego.update(frame)
-                wheel, speed_cmd = ego.wheel_percent(), ego.speed_percent()
-                found += ctl.path is not None and len(ctl.path) >= 3
+                measured = ego.wheel_percent(), ego.speed_percent()
+                ctl.commanded(*measured)                # the car did this, not what we ask
+                found += ctl.state.startswith("FOLLOW")
                 overlay = ctl.annotate(frame.copy(), draw_text=False)
-                draw_controls(overlay, wheel, speed_cmd)
+                draw_controls(overlay, wheel, speed)
                 writer.write(overlay)
-                log.writerow([f"{idx / fps:.3f}", idx, f"{wheel:.1f}", f"{speed_cmd:.1f}"])
+                log.writerow([f"{idx / fps:.3f}", idx, f"{wheel:.1f}", f"{speed:.1f}"])
+                measured_log.writerow([f"{idx / fps:.3f}", idx, *(f"{m:.1f}" for m in measured)])
                 idx += 1
             if show:                                    # preview at the video's real speed
                 cv2.imshow("FPV video - lane follower (SPACE pause, ESC quit)", overlay)
@@ -114,11 +130,12 @@ def process(video, out_root="runs", show=True):
         cap.release()
         writer.release()
         csv_file.close()
+        measured_file.close()
         if show:
             cv2.destroyAllWindows()
 
     wall = time.perf_counter() - t0
-    print(f"{video.name}: {idx} frames @ {fps:.2f} fps | dashed line found (3+ dashes) in "
+    print(f"{video.name}: {idx} frames @ {fps:.2f} fps | lane center found in "
           f"{found / max(idx, 1):.0%} of frames | {idx / wall:.0f} frames/s")
     print(f"Saved to {out}")
     return out
