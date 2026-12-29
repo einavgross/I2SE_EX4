@@ -25,14 +25,21 @@ class TurnMeter:
 
     def reset(self):
         self.prev = self.now = None
+        self._turned = ()               # the last measurement, () = not measured yet
 
     def push(self, frame):
         """The next picture (every frame)."""
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         self.prev, self.now = self.now, cv2.resize(gray, self.size, interpolation=cv2.INTER_AREA)
+        self._turned = ()
 
     def turned(self):
         """Degrees turned between the last two pictures (+ = right), None if not measurable."""
+        if self._turned == ():
+            self._turned = (self._measure(),)           # once per picture, for all who ask
+        return self._turned[0]
+
+    def _measure(self):
         top, bottom = self.rows
         if self.prev is None or bottom - top < 40:
             return None

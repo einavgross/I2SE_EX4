@@ -50,7 +50,7 @@ A standalone system made of five parts:
 2. **Perception** – finds the lane and its center line in each frame.
 3. **Controller** – turns the lane center into Wheel and Speed.
 4. **Actuation** – sends commands to the RC car or to the simulation.
-5. **User interface** – a smartphone web app, plus recording of videos and CSV logs.
+5. **User interface** – a window on the computer with the live view and keyboard control, plus recording of videos and CSV logs.
 
 ### 2.2 Users
 | User | Needs |
@@ -61,7 +61,6 @@ A standalone system made of five parts:
 
 ### 2.3 Operating environment
 - A laptop/PC running the control software (Windows/macOS/Linux).
-- A smartphone with a modern web browser on the same network.
 - The mini FPV RC car supplied by the course, and its video/control link.
 - The printed track mat used in class (layout may change).
 
@@ -113,7 +112,7 @@ Priority: **M** = Must, **S** = Should, **C** = Could.
 |----|-------------|----------|
 | FR-13 | The system shall send Wheel/Speed commands to the physical RC car with no human input. | M |
 | FR-14 | The system shall send the same commands to the simulation through the same interface. | M |
-| FR-15 | An emergency stop shall be available (web app button and keyboard key). | M |
+| FR-15 | An emergency stop shall be available (keyboard key). | M |
 
 ### 3.5 Overlay and recording
 | ID | Requirement | Priority |
@@ -140,15 +139,6 @@ Priority: **M** = Must, **S** = Should, **C** = Could.
 | FR-27 | The system shall provide a benchmark that scores a controller in the sim by: laps in 60 s, off-track events, and mean distance from lane center. | M |
 | FR-28 | The system shall provide an offline benchmark on recorded real FPV videos (e.g. lane-center detection accuracy against labelled frames). | S |
 
-### 3.8 Smartphone web app
-| ID | Requirement | Priority |
-|----|-------------|----------|
-| FR-29 | The system shall provide a web page usable from a smartphone browser, with no app install. | M |
-| FR-30 | The web app shall have **Start** and **Stop** buttons. | M |
-| FR-31 | The web app shall show the live overlay video and the current Wheel/Speed. | S |
-| FR-32 | The web app shall show a 60-second race timer and the lap count. | C |
-| FR-33 | The web app shall let the user choose the source (car / sim / video file). | C |
-
 ---
 
 ## 4. Non-Functional Requirements
@@ -171,8 +161,7 @@ Priority: **M** = Must, **S** = Should, **C** = Could.
 ## 5. External Interfaces
 
 ### 5.1 User interface
-- Smartphone web page (FR-29 – FR-33).
-- Optional desktop preview window with the overlay.
+- Desktop window with the live overlay, the commands, the race time and the laps, controlled with the keyboard.
 
 ### 5.2 Hardware interface
 - FPV camera video stream from the RC car.
@@ -214,7 +203,6 @@ runs/<YYYY-MM-DD_HH-MM-SS>/
 | FR-18 – FR-21 | After a run, check that the run folder holds both videos and a CSV with one row per frame. |
 | FR-22 – FR-25 | Side-by-side comparison of sim and real FPV frames; sim lap counter test. |
 | FR-26 – FR-28 | Benchmark script reports laps / off-track / center error. |
-| FR-29 – FR-31 | Open the web app on a phone; start and stop a run. |
 | NFR-1, NFR-2 | Timing measurements logged during runs. |
 | NFR-3 | 5 timed attempts on the class track. |
 | NFR-4 | Unplug video / command link during a test run; the car must stop. |
@@ -235,5 +223,5 @@ The detailed testing strategy will be in a separate document.
 | Training mechanism & benchmark (sim + real video) | FR-26 – FR-28 |
 | Record original video, overlay video, CSV `<time, frame, wheel, speed>` | FR-18 – FR-20 |
 | Max laps in 1 min / pass = 1 lap < 1 min | NFR-3, FR-10 |
-| Simple smartphone web app, KISS | FR-29 – FR-33, NFR-5, NFR-6 |
+| Usable by any student, KISS | NFR-5, NFR-6 |
 | Track may change | FR-7, FR-25 |

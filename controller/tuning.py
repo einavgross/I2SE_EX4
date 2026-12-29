@@ -9,6 +9,9 @@ in the follower's frame: fwd (ahead of the rear axle) and right.
 # Step 1 - lane topology and smooth curve fitting (perception sanity)
 # --------------------------------------------------------------------------------------
 PERCEPTION = dict(
+    # Even out the light (uneven light, shadows, thin glare) in the ground view before the
+    # mat and the lines are looked for: controller/light_filter.py. False = without.
+    light_filter=True,
     # Topology: on every scanline across the lane, left limit < dashed line < right limit.
     # A limit with more than this share of its points on the wrong side of the dashed line
     # (it crosses or folds over it) is dropped.
@@ -60,10 +63,27 @@ PERCEPTION = dict(
     # ends are pieces of it, not dashes. Real dashes are half a lane (9 cm) beside it.
     solid_piece_cm=7.0,
     solid_min_cm=12.0,
+    # Tracks drawn with long, widely spaced dashes (races 2026-12-27: dashes of 8-13 cm in
+    # the corners, 10-12 cm apart; they were not seen as dashes, and the car drove straight
+    # off). Dashes up to long_dash_cm count too, but only to go on where the line would
+    # otherwise end, for a piece of a border line can be as long. There, a long dash, or two
+    # dashes longer than long_link_from_cm, may be long_link_cm apart and turn up to
+    # long_link_deg. Tracks with short dashes are driven as before.
+    long_dash_cm=13.0,
+    long_link_cm=14.0,
+    long_link_deg=75.0,
+    long_link_from_cm=5.5,
+    # At a sharp corner a piece of the border line lies straight ahead, across the end of the
+    # straight. It was linked, 10 cm away, over the next dash of the bend, 6 cm away (race
+    # 2026-12-27 18:20). A dash within near_turn_cm that turns up to near_turn_deg comes
+    # first when it is closer than near_turn_ratio of the way to the one straight ahead.
+    near_turn_cm=7.0,
+    near_turn_deg=75.0,
+    near_turn_ratio=0.75,
     # The next dash: one within follow_seen_cm of the middle line seen in the last
     # follow_seen_s comes before one that only lies straighter ahead.
     follow_seen_s=0.25,
-    follow_seen_cm=2.5,
+    follow_seen_cm=3.0,
 )
 
 

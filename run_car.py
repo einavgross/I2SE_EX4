@@ -11,9 +11,10 @@ Every race (autonomous mode on, until it ends) is saved to races/<date_time>/:
     original.mp4   the camera video
     overlay.mp4    the same with the lane lines and the Wheel % / Speed % sent
     commands.csv   time, frame, wheel, speed - one row per camera frame
-    laps.csv       lap, lap_time, total_time - if laps were counted (L)
+    laps.csv       lap, lap_time, total_time - if laps were driven
 The race time runs from TAB (or, driving by hand, from the first move) until the race
-ends; it is shown top right with the laps, also in overlay.mp4.
+ends; it is shown top right with the laps, also in overlay.mp4. Laps are counted by
+themselves: one each time the car is back where the race began.
 (not in --demo, which is not the real car)
 
 Controls (the car keeps its speed when the keys are released):
@@ -23,8 +24,11 @@ Controls (the car keeps its speed when the keys are released):
   LEFT / RIGHT   steer (springs back to center)
   1 .. 9, 0      speed limit 10 % .. 90 %, 100 % (starts at 20 %), also the autonomous speed
   , / .          steering trim left / right, if the car does not drive straight
-  L              lap: press as the car crosses the start line (counts laps, lap times)
+  L              lap by hand, and from now on laps are counted from this place
   BACKSPACE      race time and laps back to 0
+  F              light filter on/off: evens out uneven light, shadows and glare before the
+                 lane is looked for (starts on; --no-filter starts it off). The recorded
+                 original.mp4 is never filtered: compare on it with compare_filter.py
   SPACE          emergency stop on/off (the speed goes back to 0)
   ESC            quit (stops the car)
 """
@@ -42,6 +46,7 @@ import cv2
 from car import CarLink, protocol
 from car.link import COMMAND_TIMEOUT
 from controller import LaneFollower, draw_controls
+from controller.lap_counter import LapCounter
 from controller.tuning import CONTROL, PERCEPTION, RECOVERY, STATE
 from run_sim import ManualDriver, draw_bar, open_video_writer, to_surface
 from run_video import CAMERA, CONTROLLER
@@ -102,8 +107,7 @@ def fmt_time(t):
 
 class LapTimer:
     """Race time and laps. The clock starts with the race (TAB) or when the car first
-    moves; a lap is counted with L as the car crosses the start line (the real car has no
-    map, so nothing else can tell where a lap ends)."""
+    moves; a lap is counted by LapCounter, or by hand with L."""
 
     def __init__(self):
         self.reset()
@@ -128,7 +132,7 @@ class LapTimer:
             self.reset()
             self.go(now)
             return None
-        t = now - self.mark
+        t = max(0.0, now - self.mark)
         self.laps.append(t)
         self.mark = now
         return t
@@ -174,6 +178,58 @@ class LapTimer:
         return img
 
 
+def set_video_fps(path, written, real):
+    """Make an MP4 written at `written` frames/s play at `real` frames/s, without encoding it
+    again: only its clock rate (the timescale of the mvhd and mdhd boxes) is changed. Every
+    frame stays, one per row of commands.csv. A file that is not as expected is left alone."""
+    def boxes(data, start, end):
+        while start + 8 <= end:
+            size, kind, head = int.from_bytes(data[start:start + 4], "big"), data[start + 4:start + 8], 8
+            if size == 1:
+                size, head = int.from_bytes(data[start + 8:start + 16], "big"), 16
+            size = size or end - start
+            if size < head:
+                return
+            yield kind, start + head, min(start + size, end)
+            start += size
+
+    def patch(data, start, end):
+        found = 0
+        for kind, a, b in boxes(data, start, end):
+            if kind in (b"trak", b"mdia"):
+                found += patch(data, a, b)
+            elif kind in (b"mvhd", b"mdhd"):            # version, flags, 2 dates, timescale
+                at = a + (20 if data[a] == 1 else 12)
+                scale = int.from_bytes(data[at:at + 4], "big") * real / written
+                data[at:at + 4] = max(1, round(scale)).to_bytes(4, "big")
+                found += 1
+        return found
+
+    try:
+        with open(path, "r+b") as f:
+            f.seek(0, 2)
+            end, pos = f.tell(), 0
+            while pos + 8 <= end:                       # find moov without reading the video
+                f.seek(pos)
+                head = f.read(16)
+                size = int.from_bytes(head[:4], "big")
+                size = int.from_bytes(head[8:16], "big") if size == 1 else size or end - pos
+                if head[4:8] == b"moov":
+                    f.seek(pos)
+                    data = bytearray(f.read(size))
+                    if patch(data, 8, len(data)) >= 2:
+                        f.seek(pos)
+                        f.write(data)
+                        return True
+                    return False
+                if size < 8:
+                    return False
+                pos += size
+    except OSError as e:
+        print(f"Video speed of {path} not corrected: {e}")
+    return False
+
+
 class RaceRecorder:
     """Saves one race: original video, overlay video and commands. The files are written
     by a background thread, so the car's control loop never waits for the disk."""
@@ -186,6 +242,7 @@ class RaceRecorder:
             self.dir, n = Path(root) / f"{name}_{n}", n + 1
         self.dir.mkdir(parents=True)
         self.fps, self.size, self.frames = fps, size, 0
+        self._first = self._last = 0.0                  # time of the first / last frame
         self._queue = queue.Queue()
         self._thread = threading.Thread(target=self._write, daemon=True)
         self._thread.start()
@@ -194,6 +251,7 @@ class RaceRecorder:
         if (frame.shape[1], frame.shape[0]) != self.size:  # the camera changed size mid-race
             frame, overlay = cv2.resize(frame, self.size), cv2.resize(overlay, self.size)
         self._queue.put((t, self.frames, frame, overlay, wheel, speed))
+        self._first, self._last = (t if self.frames == 0 else self._first), t
         self.frames += 1
 
     def _write(self):
@@ -210,6 +268,12 @@ class RaceRecorder:
                 log.writerow([f"{t:.3f}", idx, f"{wheel:.1f}", f"{speed:.1f}"])
         original.release()
         overlay_video.release()
+        # The camera delivers fewer frames than its nominal rate: play them as fast as they
+        # really came, or the video (and the clock drawn in it) runs too fast.
+        if self.frames > 1 and self._last > self._first:
+            fps = (self.frames - 1) / (self._last - self._first)
+            for name in ("original.mp4", "overlay.mp4"):
+                set_video_fps(self.dir / name, self.fps, fps)
 
     def close(self, laps=None):
         """Finish writing (the frames still queued too), and the lap times if any."""
@@ -247,6 +311,8 @@ class Autopilot:
         self.wheel, self.speed = 50.0, 0.0
         self.race, self.race_start = None, None     # recording of the current race
         self.timer = LapTimer()                       # race time and laps
+        self.lap_counter = LapCounter()               # counts them by itself
+        self.light_filter = None                      # None: as the lane follower's settings
         self.in_race = False                          # autonomous race running (TAB)
 
     def update(self, frame, number, auto, limit, manual):
@@ -262,6 +328,9 @@ class Autopilot:
             size = frame.shape[1], frame.shape[0]
             if size != self.size:
                 self.ctl, self.size = self.make(*size, protocol.VIDEO_FPS), size
+                if self.light_filter is None:
+                    self.light_filter = self.ctl.light_filter
+                self.ctl.light_filter = self.light_filter
             elif self.time is not None:                 # the real time between frames
                 self.ctl.dt = min(max(now - self.time, 0.01), 0.2)
             self.number, self.time = number, now
@@ -270,11 +339,44 @@ class Autopilot:
             if auto:
                 self.wheel, speed = ctl(frame)
                 self.speed = min(speed, limit)          # searching too: never above the limit
+                self._count_laps(frame, self.speed, now, pushed=ctl.blind_turn is not None)
                 self._record(frame, now)
             else:
                 ctl.see(frame)
                 ctl.commanded(manual[0], max(0.0, manual[1]))
+                self._count_laps(frame, max(0.0, manual[1]), now, pushed=False)
         return (self.wheel, self.speed) if auto else manual
+
+    def _count_laps(self, frame, speed, now, pushed):
+        """A lap when the car is back where the race began (controller/lap_counter.py).
+        pushed: the follower has already shown this frame to its turn meter."""
+        meter = self.ctl.turn_meter
+        if not pushed:
+            meter.push(frame)
+        if not self.timer.running:
+            return
+        at = self.lap_counter.update(meter.now, meter.turned(), speed, self.ctl.dt, now)
+        if at is not None and (t := self.timer.lap(at)) is not None:
+            print(f"Lap {len(self.timer.laps)}: {fmt_time(t)}")
+
+    def lap(self, now):
+        """Key L: a lap by hand; the start line is here from now on."""
+        t = self.timer.lap(now)
+        if t is None:
+            self.lap_counter.reset()                    # it only started the clock
+        else:
+            self.lap_counter.here(now)
+        return t
+
+    def set_light_filter(self, on):
+        """The light filter on or off, at once and for a lane follower made later."""
+        self.light_filter = on
+        if self.ctl:
+            self.ctl.light_filter = on
+
+    def reset_timer(self):
+        self.timer.reset()
+        self.lap_counter.reset()
 
     def _record(self, frame, now):
         if self.races_dir is None:
@@ -289,6 +391,8 @@ class Autopilot:
 
     def end_race(self):
         if self.in_race:                    # an autonomous race ended: its clock stops
+            if (at := self.lap_counter.finish()) is not None:       # done just before the end
+                self.timer.lap(at)
             self.timer.stop(time.monotonic())
             self.in_race = False
         if self.race:
@@ -297,7 +401,7 @@ class Autopilot:
 
     def start(self):
         self.end_race()                 # a new TAB is a new race
-        self.timer.reset()              # ...with its own time and laps
+        self.reset_timer()              # ...with its own time and laps
         self.timer.go(time.monotonic())
         self.in_race = True
         if self.ctl:
@@ -333,7 +437,7 @@ class Throttle:
         self.speed = 0.0
 
 
-def run_window(link, limit, make_follower=real_lane_follower, races_dir=RACES_DIR):
+def run_window(link, limit, make_follower=real_lane_follower, races_dir=RACES_DIR, light_filter=None):
     import pygame as pg
 
     pg.init()
@@ -344,6 +448,7 @@ def run_window(link, limit, make_follower=real_lane_follower, races_dir=RACES_DI
     steering = ManualDriver()           # only its self-centering wheel is used
     throttle = Throttle()
     pilot = Autopilot(make_follower, races_dir)
+    pilot.light_filter = light_filter
     try:
         _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, throttle)
     finally:
@@ -366,11 +471,14 @@ def _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, thr
             if ev.key == pg.K_SPACE:
                 estop = not estop
             elif ev.key == pg.K_l or ev.scancode == pg.KSCAN_L:   # crossed the start line (any keyboard language)
-                t = pilot.timer.lap(time.monotonic())
+                t = pilot.lap(time.monotonic())
                 if t is not None:
                     print(f"Lap {len(pilot.timer.laps)}: {fmt_time(t)}")
             elif ev.key == pg.K_BACKSPACE:              # time and laps back to zero
-                pilot.timer.reset()
+                pilot.reset_timer()
+            elif ev.key == pg.K_f or ev.scancode == pg.KSCAN_F:   # any keyboard language
+                pilot.set_light_filter(not pilot.light_filter)
+                print(f"Light filter {'on' if pilot.light_filter else 'off'}")
             elif ev.key == pg.K_TAB:
                 auto = not auto
                 if auto:
@@ -449,7 +557,8 @@ def _window_loop(pg, screen, font, big, clock, link, limit, pilot, steering, thr
         mode = f"AUTONOMOUS - {pilot.state}" if auto else "MANUAL"
         if pilot.race:
             mode = f"REC  {mode}"
-        info = font.render(f"{mode}   limit {limit}%  trim {trim:+d}", True,
+        light = "on" if pilot.light_filter else "off"
+        info = font.render(f"{mode}   limit {limit}%  trim {trim:+d}  filter {light}", True,
                            (255, 220, 60) if auto else (235, 235, 235))
         screen.blit(info, (W - 12 - info.get_width(), y + 28))
         screen.blit(font.render("TAB auto  UP/DN speed  LT/RT steer  1-0 limit  , . trim  "
@@ -491,6 +600,7 @@ def main():
     ap.add_argument("--check", action="store_true", help="test connection and camera, without moving the car")
     ap.add_argument("--ip", default=protocol.CAR_IP, help="the car's address (default %(default)s)")
     ap.add_argument("--limit", type=int, default=20, help="starting speed limit %% (default 20)")
+    ap.add_argument("--no-filter", action="store_true", help="start with the light filter off (key F switches it)")
     args = ap.parse_args()
     if not 0 < args.limit <= 100:
         ap.error("--limit must be between 1 and 100")
@@ -508,7 +618,7 @@ def main():
             return run_check(link)
         if args.demo:
             return run_window(link, args.limit, demo_lane_follower, races_dir=None)
-        return run_window(link, args.limit)
+        return run_window(link, args.limit, light_filter=False if args.no_filter else None)
     finally:
         link.close()
         if fake:
